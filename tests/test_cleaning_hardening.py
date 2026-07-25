@@ -14,9 +14,11 @@ fix/api-auth-ssrf-hardening (src/docscraper/cleaning/ only).
                        line-oriented patterns had their '.'/'.+?'/'.*?'
                        wildcards bounded to '[^\\n]' so they cannot cross
                        line boundaries under DOTALL-style matching.
-
-Fix C (fail-loud LLM JSON parsing) tests are added to this same file in
-a follow-up commit.
+  Fix C (MEDIUM)   -- LLMValidator._parse_validation_response() no longer
+                       treats an unparseable LLM response as a passed
+                       validation (is_valid=True); per fail-loud.md it now
+                       reports is_valid=False with low confidence and logs
+                       the parse failure with a truncated response snippet.
 
 Every test in this file is scoped to src/docscraper/cleaning/ -- no
 imports from api/, dashboard/, or src/docscraper/core/.
@@ -24,7 +26,10 @@ imports from api/, dashboard/, or src/docscraper/core/.
 
 from __future__ import annotations
 
+import logging
 import time
+
+import pytest
 
 from docscraper.cleaning.cleaner import (
     CleaningConfig,
@@ -36,6 +41,7 @@ from docscraper.cleaning.rules import (
     PatternCategory,
     PatternRegistry,
 )
+from docscraper.cleaning.llm import LLMConfig, LLMValidator
 
 
 def _make_cleaner() -> RuleBasedCleaner:
@@ -357,3 +363,90 @@ class TestRedosAdversarialInputTerminatesQuickly:
             f"cleaning the adversarial document took {elapsed:.2f}s, "
             "which suggests pathological regex backtracking has regressed"
         )
+
+
+# ---------------------------------------------------------------------------
+# FIX C -- Fail-loud JSON parsing in LLMValidator
+# ---------------------------------------------------------------------------
+
+
+def _make_validator() -> LLMValidator:
+    return LLMValidator(LLMConfig())
+
+
+class TestParseValidationResponse:
+    def test_parses_well_formed_json(self) -> None:
+        validator = _make_validator()
+        response = (
+            '{"is_valid": false, "confidence": 0.42, "issues": ["x"], '
+            '"suggestions": ["y"], "validation_type": "quality"}'
+        )
+
+        result = validator._parse_validation_response(response)
+
+        assert result.is_valid is False
+        assert result.confidence == pytest.approx(0.42)
+        assert result.issues == ["x"]
+        assert result.suggestions == ["y"]
+        assert result.validation_type == "quality"
+
+    def test_parses_json_wrapped_in_markdown_fence(self) -> None:
+        """Mirrors IntelligentContentAnalyzer's find('{')/rfind('}')
+        extraction -- tolerates a ```json fence around the JSON payload
+        even though the prompt asked for raw JSON."""
+        validator = _make_validator()
+        response = 'Sure, here you go:\n```json\n{"is_valid": true, "confidence": 0.9}\n```\n'
+
+        result = validator._parse_validation_response(response)
+
+        assert result.is_valid is True
+        assert result.confidence == pytest.approx(0.9)
+
+    def test_unparseable_response_is_fail_loud_not_silently_valid(self) -> None:
+        """This is the exact bug from the ticket: a response the model
+        returns that isn't JSON at all must NOT be reported as a passed
+        validation. Before the fix, this returned is_valid=True."""
+        validator = _make_validator()
+        response = "I'm sorry, I cannot comply with this request."
+
+        result = validator._parse_validation_response(response)
+
+        assert result.is_valid is False
+        assert result.confidence < 0.5
+        assert result.issues  # non-empty: the failure is reported, not hidden
+
+    def test_malformed_truncated_json_is_fail_loud(self) -> None:
+        validator = _make_validator()
+        response = 'Result: {"is_valid": true, "confidence": '
+
+        result = validator._parse_validation_response(response)
+
+        assert result.is_valid is False
+        assert result.confidence < 0.5
+
+    def test_parse_failure_logs_error_with_truncated_snippet(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        validator = _make_validator()
+        long_garbage = "not json at all " * 50  # far longer than 200 chars
+        assert len(long_garbage) > 200
+
+        with caplog.at_level(logging.ERROR, logger="docscraper.cleaning.llm"):
+            result = validator._parse_validation_response(long_garbage)
+
+        assert result.is_valid is False
+        error_records = [r for r in caplog.records if r.levelno == logging.ERROR]
+        assert error_records, "expected the parse failure to be logged at ERROR level"
+        logged_message = error_records[-1].getMessage()
+        assert "could not be parsed as JSON" in logged_message
+        # The raw response must be truncated in the log, not dumped in full.
+        assert long_garbage not in logged_message
+
+    def test_missing_json_object_entirely_is_fail_loud(self) -> None:
+        validator = _make_validator()
+        response = "no braces here whatsoever"
+
+        result = validator._parse_validation_response(response)
+
+        assert result.is_valid is False
+        assert result.confidence < 0.5

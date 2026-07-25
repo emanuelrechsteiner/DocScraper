@@ -295,11 +295,39 @@ Only output valid JSON, no other text."""
         return prompt
 
     def _parse_validation_response(self, response_text: str) -> ValidationResult:
-        """Parse structured response from LLM"""
-        try:
-            # Extract JSON from response
-            data = json.loads(response_text)
+        """Parse structured response from LLM into a ValidationResult.
 
+        Extracts the JSON object substring between the first ``{`` and the
+        last ``}`` (mirroring ``IntelligentContentAnalyzer._call_llm_for_analysis``
+        in ``intelligent.py``), which also tolerates responses the model
+        wraps in a ```` ```json ```` fence despite the prompt asking for
+        raw JSON.
+
+        Per ``fail-loud.md``, a response that cannot be parsed must NOT be
+        silently reported as a passed validation: an unparseable response
+        means we could not confirm the content is valid, so the fallback
+        is ``is_valid=False`` with low confidence, and the parse failure
+        (plus a truncated snippet of the raw response) is logged so the
+        failure is observable rather than silently masked.
+
+        Args:
+            response_text: Raw text content returned by the LLM.
+
+        Returns:
+            ValidationResult parsed from the response, or the fail-loud
+            fallback result if parsing failed at any stage.
+        """
+        json_start = response_text.find("{")
+        json_end = response_text.rfind("}") + 1
+
+        if not (json_start >= 0 and json_end > json_start):
+            return self._validation_parse_failure(
+                response_text, ValueError("No JSON object found in response")
+            )
+
+        json_text = response_text[json_start:json_end]
+        try:
+            data = json.loads(json_text)
             return ValidationResult(
                 is_valid=data.get("is_valid", True),
                 confidence=float(data.get("confidence", 0.8)),
@@ -307,13 +335,34 @@ Only output valid JSON, no other text."""
                 suggestions=data.get("suggestions", []),
                 validation_type=data.get("validation_type", "structure"),
             )
-        except (json.JSONDecodeError, ValueError):
-            # Fallback parsing
-            return ValidationResult(
-                is_valid=True,
-                confidence=0.6,
-                suggestions=["Response parsing issue, manual review recommended"],
-            )
+        except (json.JSONDecodeError, ValueError, TypeError, AttributeError) as e:
+            return self._validation_parse_failure(response_text, e)
+
+    @staticmethod
+    def _validation_parse_failure(response_text: str, error: Exception) -> ValidationResult:
+        """Build the fail-loud fallback result for an unparseable LLM response.
+
+        Args:
+            response_text: The raw, unparseable LLM response text.
+            error: The exception raised while attempting to parse it.
+
+        Returns:
+            A ValidationResult with is_valid=False and low confidence --
+            never treated as a passed validation.
+        """
+        snippet = response_text[:200].replace("\n", " ")
+        logger.error(
+            "LLM validation response could not be parsed as JSON: %s. "
+            "Raw response (truncated to 200 chars): %r",
+            error,
+            snippet,
+        )
+        return ValidationResult(
+            is_valid=False,
+            confidence=0.1,
+            issues=["Failed to parse LLM validation response as JSON"],
+            suggestions=["Response parsing issue, manual review recommended"],
+        )
 
     def _calculate_cost(self, input_tokens: int, output_tokens: int) -> float:
         """Calculate API cost"""
