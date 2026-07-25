@@ -402,6 +402,54 @@ class BillingService:
                     "Downgraded user %s to free tier", user.user_id
                 )
 
+    async def create_portal_session_with_repo(
+        self,
+        user_id: str,
+        return_url: str,
+        user_repo: "UserRepository",
+    ) -> dict[str, str]:
+        """Create a Stripe billing-portal session for a subscribed user.
+
+        Lets a user manage an existing subscription (update payment method,
+        change plan, cancel) via Stripe-hosted UI, without exposing any
+        billing logic on our side.
+
+        Args:
+            user_id: The user requesting portal access.
+            return_url: URL Stripe redirects to when the portal session ends.
+            user_repo: Database-backed ``UserRepository`` for this request.
+
+        Returns:
+            Dict with ``portal_url``.
+
+        Raises:
+            ValueError: If Stripe is not configured, the user is not found,
+                or the user has no Stripe customer yet (never checked out —
+                there is nothing to manage in the portal).
+        """
+        if not settings.stripe_secret_key:
+            raise ValueError(
+                "Stripe is not configured. Set PARSIFY_STRIPE_SECRET_KEY."
+            )
+
+        stripe = self._get_stripe()
+
+        user = await user_repo.get_by_user_id(user_id)
+        if user is None:
+            raise ValueError(f"User not found: {user_id}")
+        if not user.stripe_customer_id:
+            raise ValueError(
+                "No billing account found for this user. Start a checkout first."
+            )
+
+        session = stripe.billing_portal.Session.create(
+            customer=user.stripe_customer_id,
+            return_url=return_url,
+        )
+
+        logger.info("Created Stripe billing portal session for user %s", user_id)
+        return {"portal_url": session.url}
+
     async def get_subscription_status_async(
         self,
         user_id: str,
