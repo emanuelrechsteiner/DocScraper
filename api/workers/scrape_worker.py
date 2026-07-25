@@ -16,9 +16,12 @@ import logging
 from datetime import datetime, timezone
 from typing import Any
 
+from ..config import settings
 from ..db.engine import async_session_factory
 from ..db.repositories import JobRepository
 from ..models.schemas import JobStatus
+from ..security.path_guard import resolve_within_base
+from ..security.url_guard import validate_public_url
 from ..services.webhook import webhook_service
 
 logger = logging.getLogger(__name__)
@@ -54,6 +57,14 @@ async def run_scrape_job(ctx: dict[str, Any], job_id: str) -> dict[str, Any]:
         logger.info("Starting scrape job %s for %s", job_id, job.url)
 
         try:
+            # SSRF guard (#Fix4a), defense-in-depth: the router already
+            # validated this URL at submission time, but a job can sit
+            # queued for a while before a worker picks it up — re-validate
+            # immediately before the scraper opens any connection, so a
+            # DNS record repointed to an internal target after submission
+            # (or a change made directly on a queued job) is still caught.
+            await validate_public_url(job.url)
+
             from ..services.scraper_service import ScraperService
 
             service = ScraperService()
@@ -149,7 +160,16 @@ async def run_process_job(ctx: dict[str, Any], job_id: str) -> dict[str, Any]:
 
             from docscraper.core.processor import DocPostProcessor
 
-            input_dir = Path(job.url)
+            # Path-traversal guard (#Fix4b), defense-in-depth: the router
+            # already resolved+confined this path at submission time, so
+            # ``job.url`` should already be an absolute path inside the
+            # sandbox base. Re-resolve it here relative to that same base so
+            # a future caller/migration that writes an unvalidated `url`
+            # directly to the jobs table can't sneak a traversal past this
+            # worker.
+            input_dir = resolve_within_base(
+                job.url, Path(settings.process_input_base_dir)
+            )
             output_dir = Path("process_output") / job_id
             output_dir.mkdir(parents=True, exist_ok=True)
 

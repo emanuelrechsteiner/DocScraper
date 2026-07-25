@@ -411,11 +411,28 @@ class JobRepository:
         logger.info("Created %s job %s for %s", job_type, job_id, url)
         return job
 
-    async def get(self, job_id: str) -> Optional[Job]:
-        """Return the job with the given public job_id, or ``None``."""
-        result = await self._session.execute(
-            select(Job).where(Job.job_id == job_id)
-        )
+    async def get(
+        self, job_id: str, owner_key_id: Optional[str] = None
+    ) -> Optional[Job]:
+        """Return the job with the given public job_id, or ``None``.
+
+        Args:
+            job_id: Public job identifier.
+            owner_key_id: When provided, the job is only returned if it is
+                owned by this API key — a mismatch is indistinguishable from
+                a non-existent job (``None``), so callers do not leak the
+                existence of jobs they don't own. Omit for trusted,
+                system-internal callers (e.g. the background worker) that
+                operate outside of any single requester's context.
+
+        Returns:
+            The ``Job`` ORM object, or ``None`` if not found (or not owned,
+            when *owner_key_id* is given).
+        """
+        stmt = select(Job).where(Job.job_id == job_id)
+        if owner_key_id is not None:
+            stmt = stmt.where(Job.owner_key_id == owner_key_id)
+        result = await self._session.execute(stmt)
         return result.scalar_one_or_none()
 
     async def update(self, job_id: str, **kwargs: Any) -> Optional[Job]:

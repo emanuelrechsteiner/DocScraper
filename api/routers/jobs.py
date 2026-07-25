@@ -5,8 +5,10 @@ import uuid
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ..db.models import APIKey
 from ..db.repositories import JobRepository
 from ..db.session import get_db_session
+from ..middleware.auth import require_auth
 from ..models.schemas import (
     APIResponse,
     JobResultResponse,
@@ -15,28 +17,36 @@ from ..models.schemas import (
     MetaResponse,
 )
 
-router = APIRouter(tags=["jobs"])
+# Router-wide auth: every route on this router requires a valid API key, so a
+# future endpoint added here can't accidentally ship unauthenticated. Owner
+# scoping (below) additionally prevents an authenticated caller from reading
+# another caller's jobs.
+router = APIRouter(tags=["jobs"], dependencies=[Depends(require_auth)])
 
 
 @router.get("/jobs/{job_id}", response_model=APIResponse)
 async def get_job_status(
     job_id: str,
+    key: APIKey = Depends(require_auth),
     db: AsyncSession = Depends(get_db_session),
 ) -> APIResponse:
     """Get the current status of a job (#16).
 
     Args:
         job_id: Unique job identifier returned by POST /scrape or /process.
+        key: Authenticated API key — the job must be owned by this key.
         db: Injected async database session.
 
     Returns:
         APIResponse wrapping a JobStatusResponse.
 
     Raises:
-        HTTPException: 404 if job not found.
+        HTTPException: 404 if job not found, or not owned by *key* (a
+            mismatch is reported identically to "not found" so callers can't
+            probe for the existence of other users' job IDs).
     """
     repo = JobRepository(db)
-    job = await repo.get(job_id)
+    job = await repo.get(job_id, owner_key_id=key.key_id)
     if job is None:
         raise HTTPException(
             status_code=404,
@@ -63,22 +73,25 @@ async def get_job_status(
 @router.get("/jobs/{job_id}/result", response_model=APIResponse)
 async def get_job_result(
     job_id: str,
+    key: APIKey = Depends(require_auth),
     db: AsyncSession = Depends(get_db_session),
 ) -> APIResponse:
     """Get the result of a completed job (#17).
 
     Args:
         job_id: Unique job identifier.
+        key: Authenticated API key — the job must be owned by this key.
         db: Injected async database session.
 
     Returns:
         APIResponse wrapping a JobResultResponse.
 
     Raises:
-        HTTPException: 404 if job not found, 409 if job not yet completed.
+        HTTPException: 404 if job not found or not owned by *key*; 409 if
+            job not yet completed.
     """
     repo = JobRepository(db)
-    job = await repo.get(job_id)
+    job = await repo.get(job_id, owner_key_id=key.key_id)
     if job is None:
         raise HTTPException(
             status_code=404,
@@ -114,25 +127,29 @@ async def get_job_result(
 
 @router.get("/jobs", response_model=APIResponse)
 async def list_jobs(
+    key: APIKey = Depends(require_auth),
     status: JobStatus | None = Query(default=None, description="Filter by status"),
     limit: int = Query(default=50, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
     db: AsyncSession = Depends(get_db_session),
 ) -> APIResponse:
-    """List jobs with optional filtering.
+    """List jobs owned by the authenticated API key.
 
     Args:
+        key: Authenticated API key — results are scoped to this key's jobs.
         status: Optional status filter.
         limit: Maximum results to return.
         offset: Pagination offset.
         db: Injected async database session.
 
     Returns:
-        APIResponse with paginated job list.
+        APIResponse with paginated job list, scoped to the caller's jobs.
     """
     repo = JobRepository(db)
     status_str = status.value if status is not None else None
-    jobs, total = await repo.list_jobs(status=status_str, limit=limit, offset=offset)
+    jobs, total = await repo.list_jobs(
+        owner_key_id=key.key_id, status=status_str, limit=limit, offset=offset
+    )
 
     return APIResponse(
         data=[

@@ -18,6 +18,7 @@ from tenacity import (
 
 from ..config import settings
 from ..models.schemas import JobStatus, WebhookPayload
+from ..security.url_guard import validate_public_url
 
 logger = logging.getLogger(__name__)
 
@@ -118,8 +119,30 @@ class WebhookService:
         reraise=True,
     )
     async def _post_with_retry(self, url: str, payload: dict[str, Any]) -> None:
-        """POST payload to URL with automatic retries."""
-        async with httpx.AsyncClient(timeout=settings.webhook_timeout) as client:
+        """POST payload to URL with automatic retries.
+
+        SSRF guard (#Fix4a): the target is re-validated immediately before
+        EVERY POST attempt — including each individual retry, since a target
+        sitting in the retry backoff window (up to ~8s between attempts) is
+        exactly the kind of interval where DNS could be repointed. Redirects
+        are explicitly disabled (``follow_redirects=False``) rather than
+        validating each hop after the fact: a 3xx response is returned to us
+        as-is and never automatically followed, so there is no second,
+        unvalidated connection for httpx to make on our behalf.
+
+        Honest gap: this narrows, but does not eliminate, the DNS-rebinding
+        TOCTOU window between our resolve-and-check and httpx's own
+        connect — see the module docstring of ``api.security.url_guard``.
+
+        Raises:
+            SSRFValidationError: If the target no longer resolves to a
+                public address. Not in the retry set above, so this fails
+                the delivery immediately rather than retrying.
+        """
+        await validate_public_url(url)
+        async with httpx.AsyncClient(
+            timeout=settings.webhook_timeout, follow_redirects=False
+        ) as client:
             response = await client.post(
                 url,
                 json=payload,
