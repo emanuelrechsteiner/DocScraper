@@ -75,7 +75,8 @@
 | Database | PostgreSQL + SQLAlchemy | 16 + 2.0 | ADR-002 |
 | Job Queue | ARQ | >=0.26.0 | ADR-003 |
 | Authentication | API Key (SHA-256) + Clerk JWT (dashboard) | — | ADR-004, ADR-008 |
-| Rate Limiting | slowapi + Redis | — | ADR-005 |
+| Rate Limiting | Redis-backed, keyed on User | — | ADR-005, ADR-009 |
+| SSRF / Path Guards | `api/security/` (stdlib `ipaddress`, `pathlib`) | — | — |
 | Billing | Stripe | — | ADR-006 |
 | Deployment | Railway | — | ADR-007 |
 | Testing | pytest + httpx | — | — |
@@ -322,6 +323,78 @@ identity is the verified Clerk `sub`, never a client-supplied email.
 **Revisit When:**
 - If Clerk becomes the primary identity, consider issuing API keys *from* the
   dashboard and deprecating standalone API-key signup.
+
+> **Update 2026-07-25:** the "revisit" case above has partly arrived. Hardening
+> `POST /auth/keys` (it previously accepted an unauthenticated `user_id` query
+> parameter) removed the only in-band way for a new registrant to obtain a first
+> key. Keys are now minted from the authenticated dashboard session via
+> `POST /api/v1/dashboard/keys`, exactly as anticipated here. The programmatic
+> `/auth/keys` surface still exists for callers that already hold a valid key.
+
+---
+
+### ADR-009 — Rate Limiting & Usage Accounting Keyed on User, Not API Key
+
+| Field | Value |
+|-------|-------|
+| **Date** | 2026-07-25 |
+| **Status** | Accepted |
+| **Deciders** | SC002 hardening pass |
+
+**Context:** ADR-005 established per-key rate limiting. An audit found that
+limiting was not merely mis-tiered but **never active**: the slowapi `Limiter`
+was attached to neither `SlowAPIMiddleware` nor any route decorator, and the
+only configured limit was keyed on the *raw, unverified* `Authorization` header
+— so a caller could sidestep it entirely by sending a different invented bearer
+value per request. Separately, ADR-008 introduced a second authenticated surface
+(Clerk dashboard) that never passes through API-key resolution at all, so
+dashboard-initiated work — including `POST /dashboard/scrape`, which costs real
+money in OpenAI calls and compute — was neither limited nor metered.
+
+**Decision:** Enforce rate limits and record usage against the **`User`**, not
+the API key. Both authentication surfaces already resolve to the same `User`
+(ADR-008), so one shared quota per customer is the coherent unit. The hourly
+counter lives in Redis (already required for ARQ), making limits correct across
+workers and replicas.
+
+**Alternatives Considered:**
+
+| Alternative | Why Rejected |
+|-------------|-------------|
+| Keep per-key buckets, mint an implicit key per dashboard session | Creates orphaned key records and merely relocates the problem — the dashboard session's quota would still be separate from the customer's real one |
+| Per-IP limiting | Trivially bypassed, and punishes shared egress (offices, CI) |
+| Leave dashboard traffic unmetered | An authenticated user could run unlimited paid scrapes through the web UI |
+
+**Consequences:**
+- **Visible change for existing customers:** a user with N active API keys
+  previously saw (and got) N independent hourly buckets. There is now one. A
+  user with 3 keys who saw "300/hour" now correctly sees their real tier limit.
+- The dashboard's usage display reads the same bucket enforcement checks, so
+  displayed and enforced numbers can no longer disagree. Before this, a
+  dashboard-only user with no API key saw an all-zero summary while being
+  genuinely rate-limited — they could hit a 429 while the UI insisted they had
+  used nothing.
+- Redis becomes a **hard startup dependency**: the app refuses to boot without
+  it rather than silently degrading to an ineffective in-process counter. A
+  mid-life Redis outage degrades to the local counter but is logged at ERROR and
+  counted, never silent.
+- `api/middleware/usage.py` dual-writes under both `key_id` and `user_id`. The
+  `key_id` write is a deliberate bridge for the one remaining per-key reader,
+  the programmatic `/api/v1/usage` endpoint.
+- Page counts are attributed at **job completion** in the worker, not at request
+  time — a scrape request returns 202 long before any page exists.
+
+**Known Limitation:** enforcement counting is Redis-backed and therefore correct
+across processes, but the usage *display* (`get_summary`, `get_daily_breakdown`)
+still reads process-local state. Under `uvicorn --workers N` a user sees only the
+consumption that happened to land in the worker serving their request. This must
+be migrated to `UsageRepository` (Postgres) before scaling past a single worker.
+
+**Revisit When:**
+- Moving beyond one worker/replica → migrate the display path to Postgres first.
+- If per-key quotas are ever genuinely wanted (e.g. a customer wants to cap a CI
+  key separately), this becomes a sub-limit *within* the user quota, not a
+  replacement for it.
 
 ---
 

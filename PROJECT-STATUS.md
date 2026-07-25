@@ -7,10 +7,20 @@
 
 ## Current Status
 
-**Active Phase:** Baseline complete — ready for future work
-**Overall Progress:** 47/51 planned issues delivered (92%) + SC001 (dashboard) delivered
-**Last Updated:** 2026-06-17
-**Last Updated By:** status-sync (legacy baseline reconciliation)
+**Active Phase:** SC002 — Security hardening + dashboard repair (awaiting merge approval)
+**Overall Progress:** 47/51 planned issues delivered (92%) + SC001 + SC002 (on branch)
+**Last Updated:** 2026-07-25
+**Last Updated By:** team-lead hardening pass (SC002)
+
+> **SC002 (2026-07-25):** An audit found 31 defects, five of them CRITICAL —
+> including that `require_auth` was implemented but wired to no router, leaving
+> every `/api/v1/*` endpoint anonymous, and that a `user_id` query parameter
+> allowed account takeover. All five are fixed and verified on branch
+> `fix/api-auth-ssrf-hardening` (35+ commits, **not pushed**). The dashboard,
+> previously non-functional against the backend, now has its full
+> Clerk-authenticated endpoint surface plus the two workflows that only existed
+> in the Tkinter GUIs: starting a scrape and retrieving results.
+> Details: `.torvaldsen/agent-log.md`, entry 2026-07-25.
 
 > **Reconciliation note (2026-06-17):** Parsify was built as a legacy project
 > *before* the Torvaldsen workflow was applied. All implementation work landed on
@@ -99,12 +109,16 @@ dashboard (backend + React/TypeScript frontend) — **delivered**, no original i
 
 ## Quality Metrics
 
-| Metric | Current (2026-06-17) | Target |
-|--------|----------------------|--------|
-| pytest | 570 passed, 3 skipped, 0 errors | 0 errors |
-| ruff | All checks passed | 0 |
-| mypy (api/) | Clean (36 files) | 0 |
-| mypy (src/) | Clean (19 files, gradual config) | 0 |
+| Metric | Current (2026-07-25, SC002 branch) | Previous (2026-06-17) | Target |
+|--------|-----------------------------------|-----------------------|--------|
+| pytest | **803 passed**, 4 skipped, 0 errors | 570 passed | 0 errors |
+| ruff | All checks passed | All checks passed | 0 |
+| mypy (api/) | Clean (48 files) | Clean (36 files) | 0 |
+| mypy (src/) | Clean (21 files) | Clean (19 files) | 0 |
+| Frontend typecheck | **Clean** | 3 errors | 0 |
+| Frontend tests | **76 passed** | none existed | — |
+| Frontend build | Succeeds | (not in CI) | — |
+| Frontend in CI | **Own job (Node 22)** | absent | — |
 
 > Production-hardening pass (2026-06-17) closed R4/R5/R6: security-hardened the
 > dashboard auth path, brought the test suite from 307→570 passing (fixing a real

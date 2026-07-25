@@ -69,6 +69,15 @@
       "issues": [],
       "status": "complete",
       "scope_boundary": "Recorded post-hoc during legacy baseline reconciliation (2026-06-17). Not part of original F000-F005 plan. Introduces Clerk third-party auth alongside the API-key auth of ADR-004 — ADR update recommended."
+    },
+    {
+      "id": "SC002",
+      "name": "Security Hardening + Dashboard Repair & Extension",
+      "description": "Audit-driven hardening pass across api/ and src/docscraper/, plus making the SC001 dashboard functional against the backend and extending it with the two missing core workflows (start a scrape, retrieve results)",
+      "phase": "post-baseline",
+      "issues": [],
+      "status": "in_progress",
+      "scope_boundary": "Fixing audited defects and closing the dashboard/backend contract gap ONLY. Includes: wiring API-key auth, owner-scoping, SSRF/path guards, cleaning/chunking correctness, Clerk-authenticated /api/v1/dashboard/* endpoints, dashboard-initiated scrape + result download, frontend test infrastructure and CI coverage. Does NOT include: a visual redesign of the dashboard, removal of the Tkinter GUIs, new product features beyond the two named workflows, or issues #42-#45 (docs/landing)."
     }
   ],
   "scope_changes": [
@@ -81,11 +90,21 @@
       "approved_by": "human",
       "issues_added": [],
       "issues_removed": []
+    },
+    {
+      "id": "SC002",
+      "date": "2026-07-25",
+      "type": "addition",
+      "feature": "SC002-hardening-and-dashboard-repair",
+      "justification": "A full audit found 31 defects, including four verified CRITICAL security holes in api/ (API-key auth defined but never wired to any router, account takeover via an unauthenticated user_id query parameter, SSRF to cloud-metadata endpoints, path traversal via ProcessRequest.input_dir) and one CRITICAL correctness bug in src/ (the documented PostScraperCleaner lost the code-block protection its older sibling still had). The audit also established that the SC001 dashboard is largely non-functional against the backend: the frontend calls /api/v1/dashboard/* endpoints that were never implemented beyond /dashboard/me, and the two core workflows (start a scrape, retrieve results) exist only in the Tkinter GUIs. Repairing and extending the existing React/Clerk dashboard was chosen over building a new GUI because its stack (React 19, React Router v7, Tailwind v4, shadcn/Radix) is already current — the gap was the missing backend surface, not the design.",
+      "approved_by": "human",
+      "issues_added": [],
+      "issues_removed": []
     }
   ],
   "metadata": {
     "created_by": "decompose-pipeline",
-    "last_updated": "2026-06-17",
-    "last_updated_by": "status-sync-baseline-reconciliation"
+    "last_updated": "2026-07-25",
+    "last_updated_by": "team-lead-hardening-pass"
   }
 }
