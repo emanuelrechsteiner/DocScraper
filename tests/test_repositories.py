@@ -606,6 +606,47 @@ class TestJobRepositoryGet:
         result = await repo.get("job_doesnotexist")
         assert result is None
 
+    @pytest.mark.asyncio
+    async def test_get_with_matching_owner_key_id_returns_job(
+        self, db_session: AsyncSession
+    ) -> None:
+        """Fix 3: get() with the correct owner_key_id returns the job."""
+        repo = JobRepository(db_session)
+        created = await repo.create(
+            url="https://docs.example.com", owner_key_id="key_owner1"
+        )
+        fetched = await repo.get(created.job_id, owner_key_id="key_owner1")
+        assert fetched is not None
+        assert fetched.job_id == created.job_id
+
+    @pytest.mark.asyncio
+    async def test_get_with_mismatched_owner_key_id_returns_none(
+        self, db_session: AsyncSession
+    ) -> None:
+        """Fix 3 (IDOR): get() with a different owner_key_id returns None,
+        identical to "not found" — this is what lets the router respond
+        404 instead of leaking that the job exists under another owner."""
+        repo = JobRepository(db_session)
+        created = await repo.create(
+            url="https://docs.example.com", owner_key_id="key_owner1"
+        )
+        fetched = await repo.get(created.job_id, owner_key_id="key_owner2")
+        assert fetched is None
+
+    @pytest.mark.asyncio
+    async def test_get_without_owner_key_id_is_unscoped(
+        self, db_session: AsyncSession
+    ) -> None:
+        """Omitting owner_key_id preserves the old unscoped lookup, used by
+        trusted system-internal callers like the background worker."""
+        repo = JobRepository(db_session)
+        created = await repo.create(
+            url="https://docs.example.com", owner_key_id="key_owner1"
+        )
+        fetched = await repo.get(created.job_id)
+        assert fetched is not None
+        assert fetched.job_id == created.job_id
+
 
 class TestJobRepositoryUpdate:
     """Tests for JobRepository.update()."""

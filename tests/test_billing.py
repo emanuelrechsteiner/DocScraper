@@ -5,9 +5,17 @@ overage detection, and Stripe service integration.
 
 All tests that require user lookup use the DB-backed UserRepository
 via the ``app_with_db`` fixture and ``db_session``.
+
+Auth note (2026-07 security hardening): checkout and subscription-status now
+require ``Authorization: Bearer <api key>`` and derive the user from that
+key rather than a client-supplied ``user_id``. See the equivalent note in
+tests/test_api.py for the full rationale.
 """
 
 from __future__ import annotations
+
+from dataclasses import dataclass
+from uuid import uuid4
 
 import pytest
 import pytest_asyncio
@@ -15,7 +23,7 @@ from httpx import ASGITransport, AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from api.app import create_app
-from api.db.repositories import UserRepository
+from api.db.repositories import APIKeyRepository, UserRepository
 from api.db.session import get_db_session
 from api.models.schemas import BillingTier
 from api.services.billing import billing_service, PLANS
@@ -41,11 +49,41 @@ async def app_with_db(db_session: AsyncSession):
     yield application
 
 
+@dataclass
+class BootstrapKey:
+    """A user + API key provisioned directly via the repositories for tests."""
+
+    user_id: str
+    key_id: str
+    raw_key: str
+
+
 @pytest_asyncio.fixture
-async def client(app_with_db):
-    """Async HTTP client backed by the test application."""
+async def bootstrap_key(db_session: AsyncSession) -> BootstrapKey:
+    """Provision a user (free tier) and an active API key for tests.
+
+    Args:
+        db_session: In-memory SQLite session.
+
+    Returns:
+        ``BootstrapKey`` with the owning user_id, key_id, and raw key value.
+    """
+    user_repo = UserRepository(db_session)
+    user = await user_repo.create(email=f"bootstrap-{uuid4().hex[:10]}@example.com")
+    key_repo = APIKeyRepository(db_session)
+    api_key, raw_key = await key_repo.create(user_id=user.user_id, name="bootstrap")
+    await db_session.commit()
+    return BootstrapKey(user_id=user.user_id, key_id=api_key.key_id, raw_key=raw_key)
+
+
+@pytest_asyncio.fixture
+async def client(app_with_db, bootstrap_key: BootstrapKey):
+    """Async HTTP client backed by the test application, pre-authenticated."""
     transport = ASGITransport(app=app_with_db)
-    async with AsyncClient(transport=transport, base_url="http://test") as ac:
+    headers = {"Authorization": f"Bearer {bootstrap_key.raw_key}"}
+    async with AsyncClient(
+        transport=transport, base_url="http://test", headers=headers
+    ) as ac:
         yield ac
 
 
@@ -374,32 +412,48 @@ class TestSubscriptionStatus:
 
     @pytest.mark.asyncio
     async def test_subscription_returns_user_tier(
+        self, client: AsyncClient, bootstrap_key: BootstrapKey
+    ) -> None:
+        """Subscription endpoint returns the authenticated caller's tier.
+
+        Fix 2: the user is derived from the API key, not a client-supplied
+        ``user_id`` query parameter (that parameter no longer exists).
+        """
+        response = await client.get("/api/v1/billing/subscription")
+        assert response.status_code == 200
+        data = response.json()["data"]
+        assert data["tier"] == "free"
+        assert data["user_id"] == bootstrap_key.user_id
+
+    @pytest.mark.asyncio
+    async def test_subscription_orphaned_key_returns_404(
         self, client: AsyncClient, db_session: AsyncSession
     ) -> None:
-        """Subscription endpoint returns current tier."""
-        user_repo = UserRepository(db_session)
-        user = await user_repo.create("sub@example.com")
+        """Subscription endpoint returns 404 when the key's user_id has no
+        matching user row (e.g. a deleted/inconsistent account) — this is
+        the only way to reach the "user not found" branch now that user_id
+        always comes from a verified key rather than client input."""
+        key_repo = APIKeyRepository(db_session)
+        orphan_key, orphan_raw_key = await key_repo.create(
+            user_id="user_ghost_does_not_exist", name="orphan"
+        )
         await db_session.commit()
 
         response = await client.get(
             "/api/v1/billing/subscription",
-            params={"user_id": user.user_id},
-        )
-        assert response.status_code == 200
-        data = response.json()["data"]
-        assert data["tier"] == "free"
-        assert data["user_id"] == user.user_id
-
-    @pytest.mark.asyncio
-    async def test_subscription_nonexistent_user(
-        self, client: AsyncClient
-    ) -> None:
-        """Subscription endpoint returns 404 for unknown user."""
-        response = await client.get(
-            "/api/v1/billing/subscription",
-            params={"user_id": "user_nonexistent"},
+            headers={"Authorization": f"Bearer {orphan_raw_key}"},
         )
         assert response.status_code == 404
+
+    @pytest.mark.asyncio
+    async def test_subscription_requires_authentication(
+        self, client: AsyncClient
+    ) -> None:
+        """Fix 1: subscription status without credentials is rejected."""
+        response = await client.get(
+            "/api/v1/billing/subscription", headers={"Authorization": ""}
+        )
+        assert response.status_code == 401
 
 
 # ---------------------------------------------------------------------------
