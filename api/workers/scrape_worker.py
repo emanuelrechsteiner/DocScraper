@@ -18,12 +18,23 @@ enforcement uses.
 
 See ADR-003 for design rationale.
 
+Result-download bug fix: ``run_scrape_job`` persists two distinct,
+non-interchangeable lists onto the completed ``Job`` row. ``job.output_files``
+(via ``_list_output_files``) is a directory scan of what actually landed on
+disk -- these are the values the download endpoint
+(``api.routers.dashboard.results.download_dashboard_job_file``) resolves
+*file* against. ``job.summary["visited_urls"]`` (unchanged, still the raw
+``ScraperService.start_scrape`` result) is the crawled *URLs*, kept for
+diagnostics/debugging -- it was never a filename and must not be treated as
+one.
+
 Usage:
     arq api.workers.scrape_worker.WorkerSettings
 """
 
 import logging
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Optional
 
 from sqlalchemy import select
@@ -95,6 +106,63 @@ async def _resolve_billing_user_id(job: Job, session: AsyncSession) -> Optional[
     return None
 
 
+def _list_output_files(output_dir: Path) -> list[str]:
+    """Enumerate the files actually written to *output_dir* on disk.
+
+    Job download bug fix: the ``output_files`` value persisted on the job
+    record must be filenames a client can hand back to
+    ``GET /dashboard/jobs/{id}/download?file=...`` (path-guarded via
+    ``api.security.path_guard.resolve_within_base``). Deriving those names
+    from the crawl's ``visited_urls`` via
+    ``docscraper.utils.scraper_helpers.clean_filename`` was considered and
+    rejected: it would duplicate that function's URL-to-filename transform
+    (character substitution, 200-char truncation, hash suffix) in a second
+    place, and any future change to ``clean_filename`` would silently
+    desync the two -- neither a compile error nor a test failure would
+    catch it, only a live 404 for users. A directory scan can never drift
+    from what is actually downloadable because it *is* what is
+    downloadable.
+
+    Scanned recursively (``rglob``) rather than with a flat ``iterdir()``:
+    the download endpoint's *file* parameter already documents itself as
+    accepting "a filename or relative path" (subdirectory segments
+    included), so a future scraper change that nests output under
+    subdirectories is not silently misrepresented by a flat listing.
+    Currently ``DocumentationScraper`` writes every page directly under
+    its output directory (``clean_filename`` replaces ``/`` with ``_``,
+    so no nesting occurs in practice today) plus one flat
+    ``_scrape_summary.json`` -- both are real files on disk and are
+    deliberately included, not filtered by extension, so the listing
+    stays "whatever is really there" rather than a second guess at what
+    the caller probably wants.
+
+    Args:
+        output_dir: The job's output directory, as returned by
+            ``ScraperService.start_scrape`` (``result["output_dir"]``).
+
+    Returns:
+        Sorted, forward-slash relative paths (relative to *output_dir*) of
+        every regular file found. Empty if *output_dir* does not exist --
+        logged, not raised: in real runs ``DocumentationScraper.__init__``
+        always creates the directory (even for a zero-page scrape), so a
+        missing directory here only happens under a fully mocked test
+        double, not a recoverable-but-hidden production error.
+    """
+    if not output_dir.is_dir():
+        logger.warning(
+            "Scrape output directory %s does not exist; recording an "
+            "empty output_files list for this job.",
+            output_dir,
+        )
+        return []
+
+    return sorted(
+        path.relative_to(output_dir).as_posix()
+        for path in output_dir.rglob("*")
+        if path.is_file()
+    )
+
+
 async def run_scrape_job(ctx: dict[str, Any], job_id: str) -> dict[str, Any]:
     """Execute a scrape job in the background.
 
@@ -142,13 +210,23 @@ async def run_scrape_job(ctx: dict[str, Any], job_id: str) -> dict[str, Any]:
                 job_id=job_id,
             )
 
+            # Bug fix: ``output_files`` (the job field the download endpoint
+            # resolves *file* against) must be real filenames on disk, not
+            # the crawled URLs -- see ``_list_output_files`` docstring for
+            # why a directory scan replaces the previous
+            # ``list(result["visited_urls"])`` derivation. ``visited_urls``
+            # itself is left untouched inside ``summary=result`` below: it
+            # is still the record of which *URLs* were crawled, distinct
+            # from ``output_files`` (which *files* that crawl produced).
+            output_files = _list_output_files(Path(result["output_dir"]))
+
             await repo.update(
                 job_id,
                 status=JobStatus.COMPLETED.value,
                 completed_at=datetime.now(timezone.utc),
                 pages_scraped=result.get("pages_scraped", 0),
                 pages_failed=result.get("pages_failed", 0),
-                output_files=list(result.get("visited_urls", [])),
+                output_files=output_files,
                 summary=result,
                 progress=100.0,
             )

@@ -150,7 +150,13 @@ class Job(Base):
         pages_failed: Count of pages that encountered errors.
         progress: Completion percentage (0.0–100.0).
         error_message: Human-readable error if the job failed.
-        output_files: JSONB list of output file paths/URLs.
+        output_files: JSONB list of filenames (relative to the job's own
+            output directory) that a scrape actually wrote to disk --
+            populated via a directory scan
+            (``api.workers.scrape_worker._list_output_files``), NOT derived
+            from the crawled URLs. These are exactly the values the
+            download endpoint's *file* query parameter expects; see
+            ``summary`` for the separate list of crawled URLs.
         summary: JSONB arbitrary result metadata.
         owner_key_id: API key that submitted the job (set for jobs submitted
             through the API-key-authenticated surface, e.g. POST /scrape).
