@@ -270,4 +270,132 @@ describe("apiClient", () => {
       expect(url).toBe("https://runtime-override.example/api/v1/jobs");
     });
   });
+
+  describe("download", () => {
+    it("builds the URL with the query params, injects the Bearer token, and returns a Blob + filename parsed from Content-Disposition", async () => {
+      // A string response body (not `new Blob([...])`) — jsdom's `Response`
+      // constructor stringifies a `Blob` body instead of preserving its
+      // bytes ("[object Blob]"), so a string body is the reliable way to
+      // get real content back out of `response.blob()` in this test
+      // environment. Real servers stream actual file bytes; this only
+      // affects how the *test double* constructs its fake response.
+      const fetchMock = vi.fn().mockResolvedValue(
+        new Response("# hello", {
+          status: 200,
+          headers: { "Content-Disposition": 'attachment; filename="page1.md"' },
+        })
+      );
+      global.fetch = fetchMock;
+
+      const apiClient = await loadApiClient();
+      const result = await apiClient.download(
+        "/dashboard/jobs/job_123/download",
+        "test-jwt-token",
+        { file: "page1.md" },
+        "fallback.md"
+      );
+
+      const [url, init] = fetchMock.mock.calls[0];
+      expect(url).toBe(
+        `${TEST_BASE_URL}/api/v1/dashboard/jobs/job_123/download?file=page1.md`
+      );
+      expect(init.method).toBe("GET");
+      expect((init.headers as Record<string, string>).Authorization).toBe(
+        "Bearer test-jwt-token"
+      );
+      expect(result.error).toBeUndefined();
+      expect(result.data?.filename).toBe("page1.md");
+      // Duck-typed rather than `toBeInstanceOf(Blob)`: Node's native
+      // `Response.blob()` (undici) and the jsdom test environment's global
+      // `Blob` are distinct classes, so a strict `instanceof` check against
+      // the test file's `Blob` reference fails despite the value being a
+      // perfectly valid Blob at runtime.
+      expect(typeof result.data?.blob.size).toBe("number");
+      expect(await result.data?.blob.text()).toBe("# hello");
+    });
+
+    it("falls back to the provided filename when Content-Disposition is absent", async () => {
+      const fetchMock = vi
+        .fn()
+        .mockResolvedValue(new Response("content", { status: 200 }));
+      global.fetch = fetchMock;
+
+      const apiClient = await loadApiClient();
+      const result = await apiClient.download(
+        "/dashboard/jobs/job_123/download",
+        "test-jwt-token",
+        { file: "page1.md" },
+        "page1.md"
+      );
+
+      expect(result.data?.filename).toBe("page1.md");
+    });
+
+    it("decodes an RFC 5987 filename*=UTF-8'' form when present", async () => {
+      const fetchMock = vi.fn().mockResolvedValue(
+        new Response("content", {
+          status: 200,
+          headers: {
+            "Content-Disposition":
+              "attachment; filename*=UTF-8''r%C3%A9sultat.md",
+          },
+        })
+      );
+      global.fetch = fetchMock;
+
+      const apiClient = await loadApiClient();
+      const result = await apiClient.download(
+        "/dashboard/jobs/job_123/download",
+        "test-jwt-token",
+        { file: "resultat.md" },
+        "resultat.md"
+      );
+
+      expect(result.data?.filename).toBe("résultat.md");
+    });
+
+    it("surfaces the server-provided code and message on a non-2xx response (e.g. JOB_NOT_COMPLETE)", async () => {
+      const fetchMock = vi.fn().mockResolvedValue(
+        new Response(
+          JSON.stringify({
+            detail: { code: "JOB_NOT_COMPLETE", message: "Job job_123 is still running." },
+          }),
+          { status: 409 }
+        )
+      );
+      global.fetch = fetchMock;
+
+      const apiClient = await loadApiClient();
+      const result = await apiClient.download(
+        "/dashboard/jobs/job_123/download",
+        "test-jwt-token",
+        { file: "page1.md" }
+      );
+
+      expect(result.error).toEqual({
+        code: "JOB_NOT_COMPLETE",
+        message: "Job job_123 is still running.",
+      });
+      expect(result.data).toBeUndefined();
+    });
+
+    it("returns a NETWORK_ERROR result when fetch itself rejects", async () => {
+      const fetchMock = vi
+        .fn()
+        .mockRejectedValue(new TypeError("Failed to fetch"));
+      global.fetch = fetchMock;
+
+      const apiClient = await loadApiClient();
+      const result = await apiClient.download(
+        "/dashboard/jobs/job_123/download",
+        "test-jwt-token",
+        { file: "page1.md" }
+      );
+
+      expect(result.error).toEqual({
+        code: "NETWORK_ERROR",
+        message: "Failed to fetch",
+      });
+    });
+  });
 });

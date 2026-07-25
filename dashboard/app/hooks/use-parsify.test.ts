@@ -25,14 +25,19 @@ import type { ReactNode } from "react";
 import { createElement } from "react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 
-const { getTokenMock, apiGetMock, apiPostMock, apiDeleteMock } = vi.hoisted(
-  () => ({
-    getTokenMock: vi.fn(async () => "test-token"),
-    apiGetMock: vi.fn(),
-    apiPostMock: vi.fn(),
-    apiDeleteMock: vi.fn(),
-  })
-);
+const {
+  getTokenMock,
+  apiGetMock,
+  apiPostMock,
+  apiDeleteMock,
+  apiDownloadMock,
+} = vi.hoisted(() => ({
+  getTokenMock: vi.fn(async () => "test-token"),
+  apiGetMock: vi.fn(),
+  apiPostMock: vi.fn(),
+  apiDeleteMock: vi.fn(),
+  apiDownloadMock: vi.fn(),
+}));
 
 vi.mock("@clerk/react-router", () => ({
   useAuth: () => ({ getToken: getTokenMock }),
@@ -43,6 +48,7 @@ vi.mock("~/lib/api-client", () => ({
     get: apiGetMock,
     post: apiPostMock,
     delete: apiDeleteMock,
+    download: apiDownloadMock,
   },
 }));
 
@@ -55,6 +61,9 @@ const {
   useDailyUsage,
   useJobs,
   useJob,
+  useCreateScrapeJob,
+  useJobResult,
+  useDownloadJobFile,
   useSubscription,
   useCreateCheckout,
   useCreatePortalSession,
@@ -72,6 +81,9 @@ describe("use-parsify endpoint contracts", () => {
     apiGetMock.mockReset().mockResolvedValue({ data: {} });
     apiPostMock.mockReset().mockResolvedValue({ data: {} });
     apiDeleteMock.mockReset().mockResolvedValue({ data: null });
+    apiDownloadMock.mockReset().mockResolvedValue({
+      data: { blob: new Blob(["content"]), filename: "file.md" },
+    });
     getTokenMock.mockReset().mockResolvedValue("test-token");
   });
 
@@ -191,6 +203,113 @@ describe("use-parsify endpoint contracts", () => {
       "/dashboard/billing/portal",
       {},
       "test-token"
+    );
+  });
+
+  // ── Scrape submission + result/download (api/routers/dashboard/jobs.py,
+  // results.py) — previously missing from the web GUI entirely; these pin
+  // the frontend's half of that fix. ──────────────────────────────────────
+
+  it("useCreateScrapeJob POSTs /dashboard/scrape with the full request (matches ScrapeRequest)", async () => {
+    apiPostMock.mockResolvedValue({
+      data: {
+        job_id: "job_new",
+        status: "pending",
+        message: "Scrape job submitted successfully",
+        created_at: "2026-07-20T12:00:00Z",
+      },
+    });
+    const { result } = renderHook(() => useCreateScrapeJob(), { wrapper });
+
+    result.current.mutate({
+      url: "https://docs.example.com",
+      max_pages: 50,
+      webhook_url: "https://example.com/hook",
+    });
+
+    await waitFor(() => expect(apiPostMock).toHaveBeenCalled());
+    expect(apiPostMock).toHaveBeenCalledWith(
+      "/dashboard/scrape",
+      {
+        url: "https://docs.example.com",
+        max_pages: 50,
+        webhook_url: "https://example.com/hook",
+      },
+      "test-token"
+    );
+  });
+
+  it("useCreateScrapeJob invalidates the dashboard jobs query on success so the new job appears without a manual refetch", async () => {
+    apiGetMock.mockResolvedValue({
+      data: { jobs: [], total: 0, page: 1, per_page: 20 },
+    });
+    apiPostMock.mockResolvedValue({
+      data: {
+        job_id: "job_new",
+        status: "pending",
+        message: "Scrape job submitted successfully",
+        created_at: "2026-07-20T12:00:00Z",
+      },
+    });
+
+    const queryClient = new QueryClient({
+      defaultOptions: {
+        queries: { retry: false },
+        mutations: { retry: false },
+      },
+    });
+    const invalidateSpy = vi.spyOn(queryClient, "invalidateQueries");
+    function localWrapper({ children }: { children: ReactNode }) {
+      return createElement(QueryClientProvider, { client: queryClient }, children);
+    }
+
+    const { result } = renderHook(() => useCreateScrapeJob(), {
+      wrapper: localWrapper,
+    });
+
+    result.current.mutate({ url: "https://docs.example.com", max_pages: 10 });
+
+    await waitFor(() => expect(result.current.isSuccess).toBe(true));
+    expect(invalidateSpy).toHaveBeenCalledWith({
+      queryKey: ["dashboard", "jobs"],
+    });
+  });
+
+  it("useJobResult calls GET /dashboard/jobs/:id/result (api/routers/dashboard/results.py)", async () => {
+    renderHook(() => useJobResult("job_123"), { wrapper });
+
+    await waitFor(() => expect(apiGetMock).toHaveBeenCalled());
+    expect(apiGetMock).toHaveBeenCalledWith(
+      "/dashboard/jobs/job_123/result",
+      "test-token"
+    );
+  });
+
+  it("useDownloadJobFile calls apiClient.download against /dashboard/jobs/:id/download with the file as a query param", async () => {
+    const { result } = renderHook(() => useDownloadJobFile(), { wrapper });
+
+    result.current.mutate({ jobId: "job_123", file: "page1.md" });
+
+    await waitFor(() => expect(apiDownloadMock).toHaveBeenCalled());
+    expect(apiDownloadMock).toHaveBeenCalledWith(
+      "/dashboard/jobs/job_123/download",
+      "test-token",
+      { file: "page1.md" },
+      "page1.md"
+    );
+  });
+
+  it("useDownloadJobFile surfaces the server error message when the download fails (e.g. job not complete)", async () => {
+    apiDownloadMock.mockResolvedValue({
+      error: { code: "JOB_NOT_COMPLETE", message: "Job job_123 is still running." },
+    });
+    const { result } = renderHook(() => useDownloadJobFile(), { wrapper });
+
+    result.current.mutate({ jobId: "job_123", file: "page1.md" });
+
+    await waitFor(() => expect(result.current.isError).toBe(true));
+    expect(result.current.error).toEqual(
+      new Error("Job job_123 is still running.")
     );
   });
 });

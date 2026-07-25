@@ -49,3 +49,24 @@ if (!Element.prototype.releasePointerCapture) {
 if (!Element.prototype.scrollIntoView) {
   Element.prototype.scrollIntoView = () => {};
 }
+
+// jsdom does not implement `URL.createObjectURL`/`revokeObjectURL`.
+// `useDownloadJobFile` (app/hooks/use-parsify.ts) uses both to save a
+// fetched result-file `Blob` via a temporary `<a download>` element. Real
+// browsers implement both; stub them here so download-triggering tests
+// don't crash on an unimplemented DOM API.
+if (!URL.createObjectURL) {
+  URL.createObjectURL = vi.fn(() => "blob:mock-url");
+}
+if (!URL.revokeObjectURL) {
+  URL.revokeObjectURL = vi.fn();
+}
+
+// jsdom's `<a>` click implementation attempts a real (async, unimplemented)
+// navigation when `href` is set, logging a noisy "Not implemented:
+// navigation" error a tick after the triggering test already completed.
+// `triggerBrowserDownload` (app/hooks/use-parsify.ts) sets `href` to a
+// blob: URL purely to drive the browser's native save dialog via
+// `download`, never an actual navigation — stub `.click()` so jsdom doesn't
+// attempt to follow it.
+HTMLAnchorElement.prototype.click = vi.fn();

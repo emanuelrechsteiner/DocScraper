@@ -4,6 +4,13 @@
  * pagination by re-calling `useJobs()` with an updated `page`. `useJobs` is
  * mocked — no real network calls happen here (the hook itself, including its
  * endpoint-path contract, is covered in `app/hooks/use-parsify.test.ts`).
+ *
+ * `JobsPage` also renders `NewScrapeDialog` (header) and `JobResultDialog`
+ * (per row) unconditionally — both pull `useCreateScrapeJob`/
+ * `useJobResult`/`useDownloadJobFile` from this same mocked module, so the
+ * mock factory below stubs them too (harmless no-op defaults) purely so the
+ * page renders; their own behavior is covered in
+ * `new-scrape-dialog.test.tsx` / `job-result-dialog.test.tsx`.
  */
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { fireEvent, render, screen } from "@testing-library/react";
@@ -13,6 +20,9 @@ const { useJobsMock } = vi.hoisted(() => ({ useJobsMock: vi.fn() }));
 
 vi.mock("~/hooks/use-parsify", () => ({
   useJobs: useJobsMock,
+  useCreateScrapeJob: () => ({ mutateAsync: vi.fn(), isPending: false }),
+  useJobResult: () => ({ data: undefined, isLoading: false, error: null }),
+  useDownloadJobFile: () => ({ mutateAsync: vi.fn(), isPending: false }),
 }));
 
 const { default: JobsPage } = await import("./jobs");
@@ -147,5 +157,63 @@ describe("JobsPage", () => {
       page: 2,
       per_page: 20,
     });
+  });
+
+  // ── New Scrape entry point + per-row Result action ─────────────────────
+
+  it("surfaces the New Scrape entry point prominently, even while jobs are loading", () => {
+    useJobsMock.mockReturnValue({ data: undefined, isLoading: true, error: null });
+
+    render(<JobsPage />);
+
+    expect(
+      screen.getByRole("button", { name: /new scrape/i })
+    ).toBeInTheDocument();
+  });
+
+  it("enables the Result action for a completed job and disables it for a running one", () => {
+    useJobsMock.mockReturnValue({
+      data: jobsResponse({
+        jobs: [
+          makeJob({ job_id: "job_done", status: "completed" }),
+          makeJob({ job_id: "job_running", status: "running" }),
+        ],
+        total: 2,
+      }),
+      isLoading: false,
+      error: null,
+    });
+
+    render(<JobsPage />);
+
+    expect(
+      screen.getByRole("button", { name: /view result for job job_done/i })
+    ).not.toBeDisabled();
+    expect(
+      screen.getByRole("button", { name: /view result for job job_running/i })
+    ).toBeDisabled();
+  });
+
+  it("enables the Result action for a failed job so its error stays reachable, rather than only showing a status", () => {
+    useJobsMock.mockReturnValue({
+      data: jobsResponse({
+        jobs: [
+          makeJob({
+            job_id: "job_failed",
+            status: "failed",
+            error_message: "Refused to scrape 10.0.0.5",
+          }),
+        ],
+        total: 1,
+      }),
+      isLoading: false,
+      error: null,
+    });
+
+    render(<JobsPage />);
+
+    expect(
+      screen.getByRole("button", { name: /view error for job job_failed/i })
+    ).not.toBeDisabled();
   });
 });
