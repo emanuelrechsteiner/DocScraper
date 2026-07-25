@@ -19,10 +19,12 @@ from uuid import uuid4
 
 import pytest
 import pytest_asyncio
+import stripe
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from api.app import create_app
+from api.config import settings
 from api.db.repositories import APIKeyRepository, UserRepository
 from api.db.session import get_db_session
 from api.models.schemas import BillingTier
@@ -543,3 +545,435 @@ class TestBillingService:
                 cancel_url="https://example.com/cancel",
                 user_repo=user_repo,
             )
+
+
+# ---------------------------------------------------------------------------
+# Fix 1 — Stripe calls must use the SDK's async client, never block the loop
+# ---------------------------------------------------------------------------
+
+
+class TestStripeCallsAreAsync:
+    """Regression tests for Fix 1.
+
+    Prove the code path calls the SDK's `*_async` methods (which the
+    installed stripe SDK backs with a real async HTTP client) rather than
+    the blocking sync methods. Each sync method is monkeypatched to raise if
+    invoked, so the test fails loudly if a future edit reintroduces a
+    blocking call.
+    """
+
+    @pytest.mark.asyncio
+    async def test_checkout_session_uses_async_stripe_methods(
+        self, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """create_checkout_session_with_repo awaits Customer.create_async and
+        checkout.Session.create_async — never the blocking sync variants."""
+        user_repo = UserRepository(db_session)
+        user = await user_repo.create("async-checkout@example.com")
+        await db_session.commit()
+
+        monkeypatch.setattr(settings, "stripe_secret_key", "sk_test_fake")
+        monkeypatch.setattr(settings, "stripe_price_pro", "price_pro_test")
+
+        class FakeCustomer:
+            id = "cus_fake123"
+
+        class FakeCheckoutSession:
+            id = "cs_fake123"
+            url = "https://checkout.stripe.com/fake"
+
+        def _sync_should_not_be_called(*args, **kwargs):
+            raise AssertionError(
+                "blocking stripe sync method was called; must use *_async"
+            )
+
+        async def _fake_customer_create_async(*args, **kwargs):
+            return FakeCustomer()
+
+        async def _fake_session_create_async(*args, **kwargs):
+            return FakeCheckoutSession()
+
+        monkeypatch.setattr(
+            stripe.Customer, "create", _sync_should_not_be_called
+        )
+        monkeypatch.setattr(
+            stripe.Customer, "create_async", _fake_customer_create_async
+        )
+        monkeypatch.setattr(
+            stripe.checkout.Session, "create", _sync_should_not_be_called
+        )
+        monkeypatch.setattr(
+            stripe.checkout.Session, "create_async", _fake_session_create_async
+        )
+
+        result = await billing_service.create_checkout_session_with_repo(
+            user_id=user.user_id,
+            tier=BillingTier.PRO,
+            success_url="https://example.com/ok",
+            cancel_url="https://example.com/cancel",
+            user_repo=user_repo,
+        )
+        assert result["session_id"] == "cs_fake123"
+        assert result["checkout_url"] == "https://checkout.stripe.com/fake"
+
+    @pytest.mark.asyncio
+    async def test_portal_session_uses_async_stripe_method(
+        self, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """create_portal_session_with_repo awaits
+        billing_portal.Session.create_async, never the blocking sync
+        variant (this call was added with the dashboard portal endpoint and
+        was not in the audit's explicit line list, but is the same bug)."""
+        user_repo = UserRepository(db_session)
+        user = await user_repo.create("async-portal@example.com")
+        await user_repo.update(user.user_id, stripe_customer_id="cus_existing")
+        await db_session.commit()
+
+        monkeypatch.setattr(settings, "stripe_secret_key", "sk_test_fake")
+
+        class FakePortalSession:
+            url = "https://billing.stripe.com/fake-portal"
+
+        def _sync_should_not_be_called(*args, **kwargs):
+            raise AssertionError(
+                "blocking stripe.billing_portal.Session.create was called; "
+                "must use create_async"
+            )
+
+        async def _fake_portal_create_async(*args, **kwargs):
+            return FakePortalSession()
+
+        monkeypatch.setattr(
+            stripe.billing_portal.Session, "create", _sync_should_not_be_called
+        )
+        monkeypatch.setattr(
+            stripe.billing_portal.Session, "create_async", _fake_portal_create_async
+        )
+
+        result = await billing_service.create_portal_session_with_repo(
+            user_id=user.user_id,
+            return_url="https://example.com/billing",
+            user_repo=user_repo,
+        )
+        assert result["portal_url"] == "https://billing.stripe.com/fake-portal"
+
+
+# ---------------------------------------------------------------------------
+# Fix 2 — customer.subscription.updated must persist to the DB
+# ---------------------------------------------------------------------------
+
+
+class TestSubscriptionUpdatedWebhookPersistsToDb:
+    """Regression tests for Fix 2 + Fix 3.
+
+    Before the fix, `handle_webhook_event_with_repo` routed
+    `customer.subscription.updated` to an in-memory-only handler that just
+    logged — `user.tier` in Postgres was never touched. These tests send a
+    real event through the full DB-backed webhook path and then re-read the
+    user FROM THE DATABASE (not from any in-memory cache) to prove the write
+    landed.
+    """
+
+    @staticmethod
+    def _install_fake_construct_event(
+        monkeypatch: pytest.MonkeyPatch, fake_event: dict
+    ) -> None:
+        """Stub out Stripe signature verification so tests can exercise the
+        event-routing/persistence logic without fabricating a real HMAC
+        signature — the boundary being mocked is the Stripe SDK call, not
+        our own logic."""
+
+        def _fake_construct_event(payload, sig_header, secret, tolerance=300):
+            return fake_event
+
+        monkeypatch.setattr(stripe.Webhook, "construct_event", _fake_construct_event)
+
+    @pytest.mark.asyncio
+    async def test_active_subscription_persists_tier_and_fields(
+        self, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A customer.subscription.updated(status=active) event upgrades the
+        user's tier IN THE DB and persists status/period-end/cancel flag."""
+        user_repo = UserRepository(db_session)
+        user = await user_repo.create("subupdate-active@example.com")
+        await user_repo.update(user.user_id, stripe_customer_id="cus_test_active")
+        await db_session.commit()
+
+        monkeypatch.setattr(settings, "stripe_webhook_secret", "whsec_fake")
+        monkeypatch.setattr(settings, "stripe_price_enterprise", "price_ent_test")
+
+        fake_event = {
+            "type": "customer.subscription.updated",
+            "data": {
+                "object": {
+                    "id": "sub_test_active",
+                    "customer": "cus_test_active",
+                    "status": "active",
+                    "current_period_end": 1893456000,  # 2030-01-01T00:00:00Z
+                    "cancel_at_period_end": False,
+                    "items": {"data": [{"price": {"id": "price_ent_test"}}]},
+                }
+            },
+        }
+        self._install_fake_construct_event(monkeypatch, fake_event)
+
+        result = await billing_service.handle_webhook_event_with_repo(
+            payload=b"{}", signature="sig", user_repo=user_repo
+        )
+        assert result["event_type"] == "customer.subscription.updated"
+        await db_session.commit()
+
+        updated = await user_repo.get_by_user_id(user.user_id)
+        assert updated is not None
+        assert updated.tier == BillingTier.ENTERPRISE.value
+        assert updated.subscription_status == "active"
+        assert updated.stripe_subscription_id == "sub_test_active"
+        assert updated.cancel_at_period_end is False
+        assert updated.current_period_end is not None
+        assert updated.current_period_end.year == 2030
+
+    @pytest.mark.asyncio
+    async def test_canceled_subscription_downgrades_tier_in_db(
+        self, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """status=canceled downgrades an existing paid user to FREE in the DB."""
+        user_repo = UserRepository(db_session)
+        user = await user_repo.create("subupdate-canceled@example.com")
+        await user_repo.update(
+            user.user_id,
+            stripe_customer_id="cus_test_canceled",
+            tier=BillingTier.PRO.value,
+        )
+        await db_session.commit()
+
+        monkeypatch.setattr(settings, "stripe_webhook_secret", "whsec_fake")
+
+        fake_event = {
+            "type": "customer.subscription.updated",
+            "data": {
+                "object": {
+                    "id": "sub_test_canceled",
+                    "customer": "cus_test_canceled",
+                    "status": "canceled",
+                    "current_period_end": None,
+                    "cancel_at_period_end": False,
+                    "items": {"data": []},
+                }
+            },
+        }
+        self._install_fake_construct_event(monkeypatch, fake_event)
+
+        await billing_service.handle_webhook_event_with_repo(
+            payload=b"{}", signature="sig", user_repo=user_repo
+        )
+        await db_session.commit()
+
+        updated = await user_repo.get_by_user_id(user.user_id)
+        assert updated is not None
+        assert updated.tier == BillingTier.FREE.value
+        assert updated.subscription_status == "canceled"
+
+    @pytest.mark.asyncio
+    async def test_past_due_subscription_keeps_paid_tier(
+        self, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """status=past_due is a grace period: the derived (paid) tier is
+        kept, not immediately downgraded, while the raw status is still
+        recorded so the dashboard can show the real state."""
+        user_repo = UserRepository(db_session)
+        user = await user_repo.create("subupdate-pastdue@example.com")
+        await user_repo.update(
+            user.user_id,
+            stripe_customer_id="cus_test_pastdue",
+            tier=BillingTier.PRO.value,
+        )
+        await db_session.commit()
+
+        monkeypatch.setattr(settings, "stripe_webhook_secret", "whsec_fake")
+        monkeypatch.setattr(settings, "stripe_price_pro", "price_pro_test")
+
+        fake_event = {
+            "type": "customer.subscription.updated",
+            "data": {
+                "object": {
+                    "id": "sub_test_pastdue",
+                    "customer": "cus_test_pastdue",
+                    "status": "past_due",
+                    "current_period_end": None,
+                    "cancel_at_period_end": False,
+                    "items": {"data": [{"price": {"id": "price_pro_test"}}]},
+                }
+            },
+        }
+        self._install_fake_construct_event(monkeypatch, fake_event)
+
+        await billing_service.handle_webhook_event_with_repo(
+            payload=b"{}", signature="sig", user_repo=user_repo
+        )
+        await db_session.commit()
+
+        updated = await user_repo.get_by_user_id(user.user_id)
+        assert updated is not None
+        assert updated.tier == BillingTier.PRO.value
+        assert updated.subscription_status == "past_due"
+
+    @pytest.mark.asyncio
+    async def test_unknown_customer_is_ignored_not_erroring(
+        self, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """An event for a Stripe customer with no matching user must not
+        raise — it is logged and skipped (fail-loud via the log, not via a
+        500 to Stripe, which would trigger pointless webhook retries)."""
+        user_repo = UserRepository(db_session)
+        monkeypatch.setattr(settings, "stripe_webhook_secret", "whsec_fake")
+
+        fake_event = {
+            "type": "customer.subscription.updated",
+            "data": {
+                "object": {
+                    "id": "sub_ghost",
+                    "customer": "cus_does_not_exist",
+                    "status": "active",
+                    "items": {"data": []},
+                }
+            },
+        }
+        self._install_fake_construct_event(monkeypatch, fake_event)
+
+        result = await billing_service.handle_webhook_event_with_repo(
+            payload=b"{}", signature="sig", user_repo=user_repo
+        )
+        assert result["event_type"] == "customer.subscription.updated"
+
+
+# ---------------------------------------------------------------------------
+# Fix 4 — webhook errors must not leak internal details
+# ---------------------------------------------------------------------------
+
+
+class TestWebhookErrorDoesNotLeakInternals:
+    """Regression tests for Fix 4."""
+
+    @pytest.mark.asyncio
+    async def test_invalid_signature_returns_generic_message(
+        self, client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A malformed/unverifiable signature returns a fixed, generic 400
+        message — never the raw Stripe SDK exception text, which could
+        fingerprint internal library/version details."""
+        monkeypatch.setattr(settings, "stripe_webhook_secret", "whsec_test_fake_secret")
+
+        response = await client.post(
+            "/api/v1/billing/webhooks",
+            content=b'{"type": "customer.subscription.updated"}',
+            headers={
+                "content-type": "application/json",
+                "stripe-signature": "t=1,v1=deadbeefdeadbeef",
+            },
+        )
+        assert response.status_code == 400
+        body = response.json()
+        assert body["detail"]["code"] == "WEBHOOK_SIGNATURE_INVALID"
+        assert body["detail"]["message"] == "Webhook signature verification failed."
+        # The configured secret and the caller-supplied signature must never
+        # be echoed back — that would be exactly the kind of internal-detail
+        # leak Fix 4 closes.
+        assert "whsec_test_fake_secret" not in response.text
+        assert "deadbeefdeadbeef" not in response.text
+
+    @pytest.mark.asyncio
+    async def test_unexpected_processing_error_returns_500_generic(
+        self, client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """An unexpected failure AFTER signature verification succeeds is a
+        500 (not the caller's fault) with a fixed generic message — proves
+        the two failure classes (bad input vs. internal bug) are no longer
+        conflated into the same 400 bucket."""
+        monkeypatch.setattr(settings, "stripe_webhook_secret", "whsec_test_fake_secret")
+
+        def _fake_construct_event(payload, sig_header, secret, tolerance=300):
+            return {
+                "type": "checkout.session.completed",
+                "data": {"object": {}},
+            }
+
+        async def _boom(*args, **kwargs):
+            raise RuntimeError("simulated internal failure: db pool exhausted")
+
+        monkeypatch.setattr(stripe.Webhook, "construct_event", _fake_construct_event)
+        monkeypatch.setattr(
+            billing_service, "_handle_checkout_completed_db", _boom
+        )
+
+        response = await client.post(
+            "/api/v1/billing/webhooks",
+            content=b'{"type": "checkout.session.completed"}',
+            headers={
+                "content-type": "application/json",
+                "stripe-signature": "t=1,v1=whatever",
+            },
+        )
+        assert response.status_code == 500
+        body = response.json()
+        assert body["detail"]["code"] == "WEBHOOK_PROCESSING_ERROR"
+        assert "db pool exhausted" not in response.text
+        assert "RuntimeError" not in response.text
+
+
+# ---------------------------------------------------------------------------
+# Fix 5 — stripe_price_id must be a real, live value (or removed) — populated
+# ---------------------------------------------------------------------------
+
+
+class TestPlanStripePriceId:
+    """Regression tests for Fix 5.
+
+    `PlanInfo.stripe_price_id` was never populated by `billing_service.PLANS`
+    — always `None` regardless of configuration. `get_plans()`/`get_plan()`
+    now resolve it live from settings.
+    """
+
+    def test_paid_tiers_resolve_configured_price_id(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(settings, "stripe_price_pro", "price_pro_live_test")
+        monkeypatch.setattr(settings, "stripe_price_enterprise", "price_ent_live_test")
+
+        plans = billing_service.get_plans()
+        pro = next(p for p in plans if p["tier"] == BillingTier.PRO)
+        enterprise = next(p for p in plans if p["tier"] == BillingTier.ENTERPRISE)
+
+        assert pro["stripe_price_id"] == "price_pro_live_test"
+        assert enterprise["stripe_price_id"] == "price_ent_live_test"
+
+    def test_free_tier_has_no_price_id(self) -> None:
+        plans = billing_service.get_plans()
+        free = next(p for p in plans if p["tier"] == BillingTier.FREE)
+        assert free["stripe_price_id"] is None
+
+    def test_unset_price_id_resolves_to_none_not_empty_string(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(settings, "stripe_price_pro", "")
+        plan = billing_service.get_plan(BillingTier.PRO)
+        assert plan is not None
+        assert plan["stripe_price_id"] is None
+
+    def test_raw_plans_list_unaffected_by_stripe_price_id_resolution(self) -> None:
+        """`PLANS` (the module-level list other tests/imports reference
+        directly) must stay exactly as before — the live resolution is
+        applied only in the get_plans()/get_plan() accessor methods."""
+        assert len(PLANS) == 3
+        for plan in PLANS:
+            assert "stripe_price_id" not in plan
+
+    @pytest.mark.asyncio
+    async def test_plans_endpoint_returns_stripe_price_id_field(
+        self, client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(settings, "stripe_price_pro", "price_pro_endpoint_test")
+        response = await client.get("/api/v1/billing/plans")
+        assert response.status_code == 200
+        plans = {p["tier"]: p for p in response.json()["data"]}
+        assert plans["pro"]["stripe_price_id"] == "price_pro_endpoint_test"
+        assert plans["free"]["stripe_price_id"] is None
