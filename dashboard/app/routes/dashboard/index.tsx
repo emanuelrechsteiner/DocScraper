@@ -14,6 +14,7 @@ import {
 import { Skeleton } from "~/components/ui/skeleton";
 import { useApiKeys, useDailyUsage, useUsageSummary, useUser } from "~/hooks/use-parsify";
 import { ChartAreaInteractive } from "~/components/dashboard/chart-area-interactive";
+import { ErrorState } from "~/components/dashboard/error-state";
 
 function StatCard({
   title,
@@ -51,9 +52,27 @@ function StatCard({
 }
 
 function SectionCards() {
-  const { data: usage, isLoading: usageLoading } = useUsageSummary();
-  const { data: keys, isLoading: keysLoading } = useApiKeys();
-  const { data: user, isLoading: userLoading } = useUser();
+  const {
+    data: usage,
+    isLoading: usageLoading,
+    error: usageError,
+    isFetching: usageFetching,
+    refetch: refetchUsage,
+  } = useUsageSummary();
+  const {
+    data: keys,
+    isLoading: keysLoading,
+    error: keysError,
+    isFetching: keysFetching,
+    refetch: refetchKeys,
+  } = useApiKeys();
+  const {
+    data: user,
+    isLoading: userLoading,
+    error: userError,
+    isFetching: userFetching,
+    refetch: refetchUser,
+  } = useUser();
 
   const isLoading = usageLoading || keysLoading || userLoading;
 
@@ -71,6 +90,22 @@ function SectionCards() {
             </CardFooter>
           </Card>
         ))}
+      </div>
+    );
+  }
+
+  if (usageError || keysError || userError) {
+    return (
+      <div className="px-4 lg:px-6">
+        <ErrorState
+          message="Failed to load your dashboard overview."
+          onRetry={() => {
+            if (usageError) refetchUsage();
+            if (keysError) refetchKeys();
+            if (userError) refetchUser();
+          }}
+          isRetrying={usageFetching || keysFetching || userFetching}
+        />
       </div>
     );
   }

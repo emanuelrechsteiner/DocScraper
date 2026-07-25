@@ -5,7 +5,7 @@
  * real network calls happen here.
  */
 import { beforeEach, describe, expect, it } from "vitest";
-import { render, screen } from "@testing-library/react";
+import { fireEvent, render, screen } from "@testing-library/react";
 import { vi } from "vitest";
 import type { DailyUsage, UsageSummary } from "~/hooks/use-parsify";
 
@@ -117,5 +117,60 @@ describe("UsagePage", () => {
     render(<UsagePage />);
 
     expect(screen.queryByText("No usage data yet")).not.toBeInTheDocument();
+  });
+
+  it("shows a distinguishable error state (never a silent '0 / 100 requests') and retries on click when the summary query errors", () => {
+    const refetch = vi.fn();
+    useUsageSummaryMock.mockReturnValue({
+      data: undefined,
+      isLoading: false,
+      error: new Error("network down"),
+      isFetching: false,
+      refetch,
+    });
+    useDailyUsageMock.mockReturnValue({ data: [], isLoading: false });
+
+    render(<UsagePage />);
+
+    // The silent-failure regression this guards against: a failed request
+    // must never be indistinguishable from a fresh account with no usage.
+    expect(screen.queryByText(/\/ 100 requests/)).not.toBeInTheDocument();
+    expect(
+      screen.getByText("Failed to load your rate limit.")
+    ).toBeInTheDocument();
+
+    const retryButton = screen.getByRole("button", { name: /retry/i });
+    fireEvent.click(retryButton);
+
+    expect(refetch).toHaveBeenCalledTimes(1);
+  });
+
+  it("shows a distinguishable error state and retries on click when the daily usage query errors", () => {
+    const refetch = vi.fn();
+    useUsageSummaryMock.mockReturnValue({
+      data: summary({ total_requests: 42, total_pages: 10 }),
+      isLoading: false,
+      error: null,
+    });
+    useDailyUsageMock.mockReturnValue({
+      data: undefined,
+      isLoading: false,
+      error: new Error("network down"),
+      isFetching: false,
+      refetch,
+    });
+
+    render(<UsagePage />);
+
+    // Must not fall back to the empty-state copy — that would misrepresent
+    // a fetch failure as "you simply have no usage yet".
+    expect(screen.queryByText("No usage data yet")).not.toBeInTheDocument();
+    expect(
+      screen.getByText("Failed to load your usage history.")
+    ).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: /retry/i }));
+
+    expect(refetch).toHaveBeenCalledTimes(1);
   });
 });

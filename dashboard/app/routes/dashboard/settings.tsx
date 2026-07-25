@@ -12,6 +12,7 @@ import {
 } from "~/components/ui/card";
 import { Skeleton } from "~/components/ui/skeleton";
 import { Link } from "react-router";
+import { ErrorState } from "~/components/dashboard/error-state";
 import {
   useCreatePortalSession,
   useSubscription,
@@ -19,8 +20,20 @@ import {
 } from "~/hooks/use-parsify";
 
 export default function SettingsPage() {
-  const { data: user, isLoading: userLoading } = useUser();
-  const { data: subscription, isLoading: subLoading } = useSubscription();
+  const {
+    data: user,
+    isLoading: userLoading,
+    error: userError,
+    isFetching: userFetching,
+    refetch: refetchUser,
+  } = useUser();
+  const {
+    data: subscription,
+    isLoading: subLoading,
+    error: subError,
+    isFetching: subFetching,
+    refetch: refetchSubscription,
+  } = useSubscription();
   const portalSession = useCreatePortalSession();
 
   const handleManageSubscription = async () => {
@@ -29,6 +42,7 @@ export default function SettingsPage() {
   };
 
   const isLoading = userLoading || subLoading;
+  const hasError = userError || subError;
 
   return (
     <div className="flex flex-1 flex-col">
@@ -50,6 +64,15 @@ export default function SettingsPage() {
                 <Skeleton className="h-40 w-full" />
                 <Skeleton className="h-40 w-full" />
               </div>
+            ) : hasError ? (
+              <ErrorState
+                message="Failed to load your account settings."
+                onRetry={() => {
+                  if (userError) refetchUser();
+                  if (subError) refetchSubscription();
+                }}
+                isRetrying={userFetching || subFetching}
+              />
             ) : (
               <>
                 <Card>
