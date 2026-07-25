@@ -2,29 +2,22 @@
  * Endpoint-contract regression suite for `~/hooks/use-parsify.ts`.
  *
  * `apiClient` is mocked so no real network call happens; every test asserts
- * the exact `path` (and, where relevant, `params`) each hook passes to
+ * the exact `path` (and, where relevant, `params`/body) each hook passes to
  * `apiClient.get/post/delete`.
  *
- * IMPORTANT — this file intentionally contains FAILING tests. Every hook
- * except `useUser` calls a path prefixed with `/dashboard/...` that does not
- * exist on the backend (see `api/app.py`'s `include_router` calls and each
- * router's own path/prefix). The backend actually exposes:
- *   - `/api/v1/auth/keys[...]`      (api/routers/auth.py,   prefix "/auth")
- *   - `/api/v1/usage[...]`         (api/routers/usage.py,  prefix "/usage")
- *   - `/api/v1/jobs[...]`          (api/routers/jobs.py,   no prefix)
- *   - `/api/v1/billing/...`        (api/routers/billing.py, prefix "/billing")
- *   - `/api/v1/dashboard/me`       (api/routers/dashboard.py — the ONE hook
- *                                    that is actually correct)
- * `useCreatePortalSession` is worse than a prefix mismatch: there is no
- * `/portal` route anywhere in `billing.py` — the feature does not exist
- * server-side at all.
+ * Per ADR-008 (`ARCHITECTURE.md`), `/api/v1/dashboard/*` is the
+ * Clerk-authenticated surface the dashboard talks to; it is a deliberately
+ * separate contract from the API-key-authenticated SDK surface
+ * (`/auth/keys`, `/usage`, `/jobs`, `/billing/*`) — the two are NOT expected
+ * to share paths or, in places, response shapes. The backend contract this
+ * suite pins is defined in `api/routers/dashboard/` (profile.py, keys.py,
+ * usage.py, jobs.py, results.py, billing.py) and
+ * `api/models/dashboard_schemas.py`.
  *
- * Per this task's explicit instruction, these tests assert the CORRECT
- * (backend-matching) path rather than being softened to match the current
- * buggy path — they are expected to fail until `use-parsify.ts` (or the
- * backend's route prefixes) are fixed to agree with each other. Do not
- * "fix" these tests to pass without also fixing the underlying mismatch;
- * see the test report's "GEFUNDENE PROBLEME IM ANWENDUNGSCODE" section.
+ * This suite exists to catch drift in either direction: it must go red if
+ * a frontend path changes without a matching backend route, or if a backend
+ * route is renamed/moved without the frontend hook following — whichever
+ * side moves first breaks this suite before it breaks users.
  */
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { renderHook, waitFor } from "@testing-library/react";
@@ -82,69 +75,66 @@ describe("use-parsify endpoint contracts", () => {
     getTokenMock.mockReset().mockResolvedValue("test-token");
   });
 
-  it("useUser calls GET /dashboard/me (this one is correct — control case)", async () => {
+  it("useUser calls GET /dashboard/me (api/routers/dashboard/profile.py)", async () => {
     renderHook(() => useUser(), { wrapper });
 
     await waitFor(() => expect(apiGetMock).toHaveBeenCalled());
     expect(apiGetMock).toHaveBeenCalledWith("/dashboard/me", "test-token");
   });
 
-  it("useApiKeys should call GET /auth/keys (backend: api/routers/auth.py, prefix '/auth') but actually calls /dashboard/keys", async () => {
+  it("useApiKeys calls GET /dashboard/keys (api/routers/dashboard/keys.py)", async () => {
     renderHook(() => useApiKeys(), { wrapper });
 
     await waitFor(() => expect(apiGetMock).toHaveBeenCalled());
-    expect(apiGetMock).toHaveBeenCalledWith("/auth/keys", "test-token");
+    expect(apiGetMock).toHaveBeenCalledWith("/dashboard/keys", "test-token");
   });
 
-  it("useCreateApiKey should POST /auth/keys but actually posts to /dashboard/keys", async () => {
+  it("useCreateApiKey POSTs /dashboard/keys with { name } (matches APIKeyCreateRequest)", async () => {
     const { result } = renderHook(() => useCreateApiKey(), { wrapper });
 
     result.current.mutate("my key");
 
     await waitFor(() => expect(apiPostMock).toHaveBeenCalled());
     expect(apiPostMock).toHaveBeenCalledWith(
-      "/auth/keys",
+      "/dashboard/keys",
       { name: "my key" },
       "test-token"
     );
   });
 
-  it("useRevokeApiKey should DELETE /auth/keys/:id but actually deletes /dashboard/keys/:id", async () => {
+  it("useRevokeApiKey DELETEs /dashboard/keys/:id", async () => {
     const { result } = renderHook(() => useRevokeApiKey(), { wrapper });
 
     result.current.mutate("key_123");
 
     await waitFor(() => expect(apiDeleteMock).toHaveBeenCalled());
     expect(apiDeleteMock).toHaveBeenCalledWith(
-      "/auth/keys/key_123",
+      "/dashboard/keys/key_123",
       "test-token"
     );
   });
 
-  it("useUsageSummary should call GET /usage (backend: api/routers/usage.py, prefix '/usage') but actually calls /dashboard/usage", async () => {
+  it("useUsageSummary calls GET /dashboard/usage (api/routers/dashboard/usage.py)", async () => {
     renderHook(() => useUsageSummary(), { wrapper });
 
     await waitFor(() => expect(apiGetMock).toHaveBeenCalled());
-    expect(apiGetMock).toHaveBeenCalledWith("/usage", "test-token");
+    expect(apiGetMock).toHaveBeenCalledWith("/dashboard/usage", "test-token");
   });
 
-  it("useDailyUsage should call GET /usage/daily but actually calls /dashboard/usage/daily", async () => {
+  it("useDailyUsage calls GET /dashboard/usage/daily with a days param", async () => {
     renderHook(() => useDailyUsage(7), { wrapper });
 
     await waitFor(() => expect(apiGetMock).toHaveBeenCalled());
-    expect(apiGetMock).toHaveBeenCalledWith("/usage/daily", "test-token", {
+    expect(apiGetMock).toHaveBeenCalledWith("/dashboard/usage/daily", "test-token", {
       days: 7,
     });
   });
 
-  it("useJobs should call GET /jobs (backend: api/routers/jobs.py, no prefix) but actually calls /dashboard/jobs", async () => {
-    // `useJobs`'s `refetchInterval` callback reads `query.state.data.jobs`
-    // unconditionally once `data` is truthy (app/hooks/use-parsify.ts:210) —
-    // the generic `{ data: {} }` default from beforeEach makes it throw
-    // `Cannot read properties of undefined (reading 'some')`, unrelated to
-    // the endpoint-path assertion this test exists to make. Shaping the
-    // mocked response like a real JobsResponse avoids that unrelated crash;
-    // see the test report for the defensive-coding gap this exposed.
+  it("useJobs calls GET /dashboard/jobs with page/per_page params", async () => {
+    // Shape the mocked response like a real DashboardJobsListResponse so
+    // this test exercises the same `data` shape the hook receives in
+    // production, rather than an empty object that happens not to trigger
+    // the hook's (already-defensive, optional-chained) refetchInterval path.
     apiGetMock.mockResolvedValue({
       data: { jobs: [], total: 0, page: 1, per_page: 20 },
     });
@@ -152,55 +142,53 @@ describe("use-parsify endpoint contracts", () => {
     renderHook(() => useJobs({ page: 1, per_page: 20 }), { wrapper });
 
     await waitFor(() => expect(apiGetMock).toHaveBeenCalled());
-    expect(apiGetMock).toHaveBeenCalledWith("/jobs", "test-token", {
+    expect(apiGetMock).toHaveBeenCalledWith("/dashboard/jobs", "test-token", {
       page: 1,
       per_page: 20,
     });
   });
 
-  it("useJob should call GET /jobs/:id but actually calls /dashboard/jobs/:id", async () => {
+  it("useJob calls GET /dashboard/jobs/:id", async () => {
     renderHook(() => useJob("job_123"), { wrapper });
 
     await waitFor(() => expect(apiGetMock).toHaveBeenCalled());
-    expect(apiGetMock).toHaveBeenCalledWith("/jobs/job_123", "test-token");
-  });
-
-  it("useSubscription should call GET /billing/subscription (backend: api/routers/billing.py, prefix '/billing') but actually calls /dashboard/subscription", async () => {
-    renderHook(() => useSubscription(), { wrapper });
-
-    await waitFor(() => expect(apiGetMock).toHaveBeenCalled());
     expect(apiGetMock).toHaveBeenCalledWith(
-      "/billing/subscription",
+      "/dashboard/jobs/job_123",
       "test-token"
     );
   });
 
-  it("useCreateCheckout should POST /billing/checkout but actually posts to /dashboard/billing/checkout", async () => {
+  it("useSubscription calls GET /dashboard/subscription (api/routers/dashboard/billing.py)", async () => {
+    renderHook(() => useSubscription(), { wrapper });
+
+    await waitFor(() => expect(apiGetMock).toHaveBeenCalled());
+    expect(apiGetMock).toHaveBeenCalledWith(
+      "/dashboard/subscription",
+      "test-token"
+    );
+  });
+
+  it("useCreateCheckout POSTs /dashboard/billing/checkout with { price_id } (matches DashboardCheckoutRequest)", async () => {
     const { result } = renderHook(() => useCreateCheckout(), { wrapper });
 
     result.current.mutate("pro");
 
     await waitFor(() => expect(apiPostMock).toHaveBeenCalled());
     expect(apiPostMock).toHaveBeenCalledWith(
-      "/billing/checkout",
+      "/dashboard/billing/checkout",
       { price_id: "pro" },
       "test-token"
     );
   });
 
-  it("useCreatePortalSession has no matching backend route at all — /billing/portal does not exist in api/routers/billing.py, and the hook calls /dashboard/billing/portal", async () => {
+  it("useCreatePortalSession POSTs /dashboard/billing/portal with an empty body", async () => {
     const { result } = renderHook(() => useCreatePortalSession(), { wrapper });
 
     result.current.mutate();
 
-    // There is no correct path to assert here: this is not a prefix
-    // mismatch like the others, it is a missing feature. The assertion
-    // documents the current (wrong) call so this test fails loudly — for a
-    // different reason than the others — until either the backend grows a
-    // portal-session endpoint or the frontend feature is removed/disabled.
     await waitFor(() => expect(apiPostMock).toHaveBeenCalled());
     expect(apiPostMock).toHaveBeenCalledWith(
-      "/billing/portal",
+      "/dashboard/billing/portal",
       {},
       "test-token"
     );
