@@ -342,6 +342,67 @@ class TestJobEndpoints:
         assert len(data["output_files"]) == 2
 
     @pytest.mark.asyncio
+    async def test_get_job_result_failed_includes_error_message(
+        self, client: AsyncClient, db_session: AsyncSession
+    ) -> None:
+        """A failed job's /result now surfaces WHY, matching what the
+        sibling status endpoint already exposes -- previously this endpoint
+        dropped error_message entirely."""
+        create_resp = await client.post(
+            "/api/v1/scrape",
+            json={"url": "https://docs.example.com"},
+        )
+        job_id = create_resp.json()["data"]["job_id"]
+
+        repo = JobRepository(db_session)
+        await repo.update(
+            job_id,
+            status=JobStatus.FAILED.value,
+            completed_at=datetime.now(timezone.utc),
+            error_message="simulated scraper crash",
+        )
+        await db_session.commit()
+
+        response = await client.get(f"/api/v1/jobs/{job_id}/result")
+        assert response.status_code == 200
+        data = response.json()["data"]
+        assert data["status"] == "failed"
+        assert data["error_message"] == "simulated scraper crash"
+
+    @pytest.mark.asyncio
+    async def test_get_job_result_cancelled_returns_200_not_409(
+        self, client: AsyncClient, db_session: AsyncSession
+    ) -> None:
+        """CANCELLED terminal-status bug fix: cancelled is a terminal
+        JobStatus value, so /result must not answer it with a permanent 409
+        ("still cancelled") the way a genuinely in-flight job gets. The
+        reason (when known) surfaces via error_message, the same field used
+        for failed jobs; output_files/total_pages stay honestly empty since
+        no code path in this codebase populates partial results for a
+        cancelled job."""
+        create_resp = await client.post(
+            "/api/v1/scrape",
+            json={"url": "https://docs.example.com"},
+        )
+        job_id = create_resp.json()["data"]["job_id"]
+
+        repo = JobRepository(db_session)
+        await repo.update(
+            job_id,
+            status=JobStatus.CANCELLED.value,
+            completed_at=datetime.now(timezone.utc),
+            error_message="cancelled by user request",
+        )
+        await db_session.commit()
+
+        response = await client.get(f"/api/v1/jobs/{job_id}/result")
+        assert response.status_code == 200
+        data = response.json()["data"]
+        assert data["status"] == "cancelled"
+        assert data["error_message"] == "cancelled by user request"
+        assert data["output_files"] == []
+
+    @pytest.mark.asyncio
     async def test_list_jobs(self, client: AsyncClient) -> None:
         """List endpoint returns all created jobs."""
         await client.post(

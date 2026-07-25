@@ -93,7 +93,12 @@ async def get_job_result(
 
     Raises:
         HTTPException: 404 if job not found or not owned by *key*; 409 if
-            job not yet completed.
+            the job is still pending/running (neither ``completed``,
+            ``failed``, nor ``cancelled`` -- all three are terminal states
+            with a result to report; see
+            ``api.routers.dashboard.results.get_dashboard_job_result`` for
+            the identical fix and its rationale on this codebase's
+            dashboard-surface twin of this endpoint).
     """
     repo = JobRepository(db)
     job = await repo.get(job_id, owner_key_id=key.key_id)
@@ -103,7 +108,11 @@ async def get_job_result(
             detail={"code": "JOB_NOT_FOUND", "message": f"Job {job_id} not found"},
         )
 
-    terminal_statuses = {JobStatus.COMPLETED.value, JobStatus.FAILED.value}
+    terminal_statuses = {
+        JobStatus.COMPLETED.value,
+        JobStatus.FAILED.value,
+        JobStatus.CANCELLED.value,
+    }
     if job.status not in terminal_statuses:
         raise HTTPException(
             status_code=409,
@@ -125,6 +134,7 @@ async def get_job_result(
             output_files=job.output_files or [],
             summary=job.summary,
             completed_at=job.completed_at,
+            error_message=job.error_message,
         ).model_dump(mode="json"),
         meta=MetaResponse(request_id=f"req_{uuid.uuid4().hex[:12]}"),
     )

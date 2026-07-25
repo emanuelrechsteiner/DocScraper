@@ -128,15 +128,40 @@ class JobStatusResponse(BaseModel):
 
 
 class JobResultResponse(BaseModel):
-    """Response body for GET /api/v1/jobs/{id}/result."""
+    """Response body for GET /api/v1/jobs/{id}/result.
+
+    ``error_message`` (added alongside the ``CANCELLED`` terminal-status
+    fix) gives ``failed`` and ``cancelled`` jobs the same explanation this
+    endpoint's sibling ``GET /jobs/{id}`` (``JobStatusResponse``) already
+    exposes -- previously a caller had to poll the status endpoint
+    separately just to learn *why* a non-completed terminal job ended that
+    way.
+    """
 
     job_id: str
     status: JobStatus
     total_pages: int = Field(default=0)
     failed_pages: int = Field(default=0)
-    output_files: list[str] = Field(default_factory=list)
+    output_files: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Filenames relative to the job's output directory, exactly as "
+            "expected by the 'file' query parameter of the download "
+            "endpoint. Derived from a scan of what was actually written to "
+            "disk, not from the crawled URLs."
+        ),
+    )
     summary: Optional[dict[str, Any]] = None
     completed_at: Optional[datetime] = None
+    error_message: Optional[str] = Field(
+        default=None,
+        description=(
+            "Why the job did not complete successfully. Set for 'failed' "
+            "jobs (the scraper's raised error) and, when known, for "
+            "'cancelled' jobs (who/what triggered the cancellation). "
+            "Always None for 'completed' jobs."
+        ),
+    )
 
 
 # ---------------------------------------------------------------------------

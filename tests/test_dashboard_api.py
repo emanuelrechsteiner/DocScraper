@@ -559,6 +559,60 @@ class TestDashboardJobDetailAndResult:
         assert data["total_pages"] == 3
 
     @pytest.mark.asyncio
+    async def test_result_failed_includes_error_message(
+        self, client: AsyncClient, db_session: AsyncSession
+    ) -> None:
+        """A failed job's /result now surfaces WHY (dashboard surface)."""
+        create_resp = await client.post(
+            "/api/v1/dashboard/scrape", json={"url": "https://docs.example.com"}
+        )
+        job_id = create_resp.json()["data"]["job_id"]
+
+        job_repo = JobRepository(db_session)
+        await job_repo.update(
+            job_id,
+            status=JobStatus.FAILED.value,
+            error_message="simulated scraper crash",
+        )
+        await db_session.commit()
+
+        response = await client.get(f"/api/v1/dashboard/jobs/{job_id}/result")
+        assert response.status_code == 200
+        data = response.json()["data"]
+        assert data["status"] == "failed"
+        assert data["error_message"] == "simulated scraper crash"
+
+    @pytest.mark.asyncio
+    async def test_result_cancelled_returns_200_not_409(
+        self, client: AsyncClient, db_session: AsyncSession
+    ) -> None:
+        """CANCELLED terminal-status bug fix (dashboard surface): a
+        cancelled job's /result no longer answers with a permanent 409.
+        The dashboard UI (job-result-dialog.tsx) still disables the result
+        action for 'cancelled' in the jobs table -- that dialog never opens
+        for a cancelled row, so this backend-only fix cannot regress it --
+        but the endpoint itself is now honest for direct API callers."""
+        create_resp = await client.post(
+            "/api/v1/dashboard/scrape", json={"url": "https://docs.example.com"}
+        )
+        job_id = create_resp.json()["data"]["job_id"]
+
+        job_repo = JobRepository(db_session)
+        await job_repo.update(
+            job_id,
+            status=JobStatus.CANCELLED.value,
+            error_message="cancelled by user request",
+        )
+        await db_session.commit()
+
+        response = await client.get(f"/api/v1/dashboard/jobs/{job_id}/result")
+        assert response.status_code == 200
+        data = response.json()["data"]
+        assert data["status"] == "cancelled"
+        assert data["error_message"] == "cancelled by user request"
+        assert data["output_files"] == []
+
+    @pytest.mark.asyncio
     async def test_result_foreign_job_returns_404(
         self,
         client: AsyncClient,
@@ -668,6 +722,28 @@ class TestDashboardJobDownload:
             "/api/v1/dashboard/scrape", json={"url": "https://docs.example.com"}
         )
         job_id = create_resp.json()["data"]["job_id"]
+
+        response = await client.get(
+            f"/api/v1/dashboard/jobs/{job_id}/download", params={"file": "result.md"}
+        )
+        assert response.status_code == 409
+
+    @pytest.mark.asyncio
+    async def test_download_cancelled_job_still_returns_409(
+        self, client: AsyncClient, db_session: AsyncSession
+    ) -> None:
+        """Deliberate scope decision (Task 3): unlike /result, /download
+        keeps requiring COMPLETED. No code path in this codebase populates
+        real output files for a cancelled job, so opening this endpoint for
+        'cancelled' would promise partial results that don't exist."""
+        create_resp = await client.post(
+            "/api/v1/dashboard/scrape", json={"url": "https://docs.example.com"}
+        )
+        job_id = create_resp.json()["data"]["job_id"]
+
+        job_repo = JobRepository(db_session)
+        await job_repo.update(job_id, status=JobStatus.CANCELLED.value)
+        await db_session.commit()
 
         response = await client.get(
             f"/api/v1/dashboard/jobs/{job_id}/download", params={"file": "result.md"}

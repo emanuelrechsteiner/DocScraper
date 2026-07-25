@@ -5,6 +5,16 @@
 
 The download endpoint is the second of the two core workflows previously
 missing from the web GUI entirely.
+
+CANCELLED note: as of this module, ``/result`` treats ``JobStatus.CANCELLED``
+as terminal (200, not the previous permanent 409) and reports a reason via
+``error_message`` when one is recorded. No code path in this codebase
+currently sets a job to ``cancelled`` -- there is no cancel endpoint -- so
+this is forward-looking correctness for whenever that lands, not a behavior
+change any current caller can trigger today. ``/download`` deliberately
+still requires ``COMPLETED`` -- a cancelled job has no code path that
+populates real output files, so opening the download endpoint for it would
+promise partial results that don't exist.
 """
 
 import uuid
@@ -46,7 +56,10 @@ async def get_dashboard_job_result(
         API-key surface — same shape fits the dashboard's needs).
 
     Raises:
-        HTTPException: 404 if not found/not owned; 409 if not yet complete.
+        HTTPException: 404 if not found/not owned; 409 if the job is still
+            pending/running (neither ``completed``, ``failed``, nor
+            ``cancelled`` -- all three are terminal states with a result to
+            report, even though only ``completed`` has downloadable files).
     """
     key_ids = await owned_key_ids(user, db)
     repo = JobRepository(db)
@@ -57,7 +70,23 @@ async def get_dashboard_job_result(
             detail={"code": "JOB_NOT_FOUND", "message": f"Job {job_id} not found"},
         )
 
-    terminal_statuses = {JobStatus.COMPLETED.value, JobStatus.FAILED.value}
+    # CANCELLED bug fix: CANCELLED is a terminal JobStatus value (see the
+    # enum) -- a cancelled job is DONE, not "still cancelled". Excluding it
+    # here meant /result answered every cancelled job with a permanent 409
+    # ("Job {id} is still cancelled"), which is false (the job is not
+    # "still" anything, it has stopped) and gave the caller no way to ever
+    # learn why. It now returns 200 like `failed`, with `error_message`
+    # carrying the reason when one was recorded at cancellation time (there
+    # is currently no producer that sets CANCELLED -- see
+    # api/routers/dashboard/results.py module notes -- so today this path
+    # only guards against a future/manual cancellation writing the status
+    # directly; `output_files`/`total_pages` stay honestly whatever was
+    # recorded, empty by default, never invented).
+    terminal_statuses = {
+        JobStatus.COMPLETED.value,
+        JobStatus.FAILED.value,
+        JobStatus.CANCELLED.value,
+    }
     if job.status not in terminal_statuses:
         raise HTTPException(
             status_code=409,
@@ -79,6 +108,7 @@ async def get_dashboard_job_result(
             output_files=job.output_files or [],
             summary=job.summary,
             completed_at=job.completed_at,
+            error_message=job.error_message,
         ).model_dump(mode="json"),
         meta=MetaResponse(request_id=f"req_{uuid.uuid4().hex[:12]}"),
     )
