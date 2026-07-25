@@ -240,6 +240,36 @@ class TestScrapeEndpoint:
         assert response.status_code == 400
         assert response.json()["detail"]["code"] == "UNSAFE_URL"
 
+    @pytest.mark.asyncio
+    async def test_scrape_accepts_default_markdown_output_format(
+        self, client: AsyncClient
+    ) -> None:
+        """The only value the engine produces is still accepted (202)."""
+        response = await client.post(
+            "/api/v1/scrape",
+            json={"url": "https://docs.example.com", "output_format": "markdown"},
+        )
+        assert response.status_code == 202
+
+    @pytest.mark.asyncio
+    async def test_scrape_rejects_unsupported_output_format(
+        self, client: AsyncClient
+    ) -> None:
+        """output_format bug fix: the field previously accepted any string
+        and silently ignored it -- ScraperService.start_scrape() never took
+        the value, so the API promised a choice it never honored. A
+        non-markdown value is now rejected outright with a clear 400
+        instead of quietly always producing markdown."""
+        response = await client.post(
+            "/api/v1/scrape",
+            json={"url": "https://docs.example.com", "output_format": "json"},
+        )
+        assert response.status_code == 400
+        body = response.json()
+        assert body["detail"]["code"] == "UNSUPPORTED_OUTPUT_FORMAT"
+        assert "json" in body["detail"]["message"]
+        assert "markdown" in body["detail"]["message"]
+
 
 # ---------------------------------------------------------------------------
 # Job status/result endpoints (#16, #17)

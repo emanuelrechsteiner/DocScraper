@@ -11,6 +11,7 @@ from ..db.session import get_db_session
 from ..middleware.auth import require_auth
 from ..middleware.rate_limit import enforce_api_key_rate_limit
 from ..models.schemas import (
+    SUPPORTED_SCRAPE_OUTPUT_FORMATS,
     APIResponse,
     JobStatus,
     MetaResponse,
@@ -51,8 +52,23 @@ async def create_scrape_job(
 
     Raises:
         HTTPException: 400 if the target URL or webhook URL points at a
-            private/internal network address (SSRF guard).
+            private/internal network address (SSRF guard), or if
+            *output_format* is not supported by the scraping engine.
     """
+    if request.output_format not in SUPPORTED_SCRAPE_OUTPUT_FORMATS:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "code": "UNSUPPORTED_OUTPUT_FORMAT",
+                "message": (
+                    f"output_format={request.output_format!r} is not "
+                    "supported. The scraping engine only produces markdown "
+                    f"output; supported values: "
+                    f"{sorted(SUPPORTED_SCRAPE_OUTPUT_FORMATS)}."
+                ),
+            },
+        )
+
     try:
         await validate_public_url(str(request.url))
         if request.webhook_url:

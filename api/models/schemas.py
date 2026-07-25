@@ -33,6 +33,21 @@ class BillingTier(str, Enum):
 # Scrape models
 # ---------------------------------------------------------------------------
 
+# The scraping engine (``docscraper.core.scraper.DocumentationScraper`` via
+# ``docscraper.utils.scraper_helpers.save_content``) unconditionally writes
+# markdown with a fixed frontmatter shape -- there is no format branch
+# anywhere in that code path. ``ScrapeRequest.output_format`` previously
+# accepted any string and silently ignored it (``ScraperService.start_scrape``
+# never received the value at all), which is exactly the silent-fallback
+# fail-loud.md forbids: the API promised a choice it did not honor. Rather
+# than implement multi-format output the engine cannot produce, the request
+# is now validated against this set at the router layer (see
+# ``api/routers/scrape.py`` and ``api/routers/dashboard/jobs.py``) so an
+# unsupported value gets an honest 400 instead of being silently discarded.
+# Existing callers already sending the default ("markdown") are unaffected.
+SUPPORTED_SCRAPE_OUTPUT_FORMATS = frozenset({"markdown"})
+
+
 class ScrapeRequest(BaseModel):
     """Request body for POST /api/v1/scrape."""
 
@@ -40,7 +55,15 @@ class ScrapeRequest(BaseModel):
     max_pages: int = Field(
         default=100, ge=1, le=10000, description="Maximum pages to scrape"
     )
-    output_format: str = Field(default="markdown", description="Output format")
+    output_format: str = Field(
+        default="markdown",
+        description=(
+            "Output format. Only 'markdown' is currently supported -- the "
+            "scraping engine has no other output path. Any other value is "
+            "rejected with 400 UNSUPPORTED_OUTPUT_FORMAT at submission time "
+            "(see SUPPORTED_SCRAPE_OUTPUT_FORMATS)."
+        ),
+    )
     webhook_url: Optional[HttpUrl] = Field(
         default=None, description="URL for job completion callback"
     )

@@ -411,6 +411,20 @@ class TestDashboardScrapeJob:
         )
         assert response.status_code == 401
 
+    @pytest.mark.asyncio
+    async def test_create_scrape_job_rejects_unsupported_output_format(
+        self, client: AsyncClient
+    ) -> None:
+        """output_format bug fix (dashboard surface): same rejection as the
+        API-key surface -- the field previously accepted any string and
+        silently produced markdown regardless."""
+        response = await client.post(
+            "/api/v1/dashboard/scrape",
+            json={"url": "https://docs.example.com", "output_format": "pdf"},
+        )
+        assert response.status_code == 400
+        assert response.json()["detail"]["code"] == "UNSUPPORTED_OUTPUT_FORMAT"
+
 
 class TestDashboardJobsList:
     @pytest.mark.asyncio
