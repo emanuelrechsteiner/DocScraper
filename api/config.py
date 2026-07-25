@@ -63,6 +63,13 @@ class Settings(BaseSettings):
     max_concurrent_jobs: int = 5
     job_result_ttl: int = 86400  # 24 hours in seconds
 
+    # Process job input sandbox (path-traversal guard). `ProcessRequest.input_dir`
+    # is resolved and must stay within this directory — matches the default
+    # output directory used by ScraperService, so "process" naturally consumes
+    # what a prior "scrape" job produced. Override in production via
+    # PARSIFY_PROCESS_INPUT_BASE_DIR.
+    process_input_base_dir: str = "scrape_output"
+
     model_config = {"env_file": ".env", "env_prefix": "PARSIFY_", "extra": "ignore"}
 
 
