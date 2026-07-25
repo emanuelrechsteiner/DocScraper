@@ -32,14 +32,19 @@ Dual write: when BOTH identities are available (i.e. a request came in via
 an API key, which the dashboard-scoped ``enforce_api_key_rate_limit`` also
 tags with the owning user's ``billing_identity``), usage is recorded under
 BOTH the API key's own ``key_id`` and the user's ``user_id``. This is a
-deliberate bridge, not an oversight: ``api/routers/usage.py`` and
-``api/routers/dashboard/usage.py`` (outside this fix's file-ownership
-scope) still read per-key summaries by ``key_id`` — dual-writing keeps
-those existing, already-tested surfaces correct while the new ``user_id``
-bucket is what ``check_rate_limit``/``check_overage`` actually enforce
-against. See the accompanying fix report ("Fix 2") for the full rationale
-and the residual gap this leaves in ``GET /dashboard/usage``'s displayed
-totals for dashboard-originated (no-API-key) requests.
+deliberate bridge, not an oversight — but its justification has narrowed
+since the read-path fix (commit 1ffca40): ``api/routers/dashboard/usage.py``
+was migrated to read the shared ``user_id`` bucket directly and no longer
+needs the per-key write at all. The bridge survives for exactly ONE
+remaining reader: ``api/routers/usage.py`` (the API-key-authenticated
+surface, outside this fix's file-ownership scope), which still reads
+per-key summaries by ``key_id`` and is now the sole surviving consumer of
+that bucket — dual-writing keeps that existing, already-tested surface
+correct while the ``user_id`` bucket is what ``check_rate_limit``/
+``check_overage`` actually enforce against. See
+``api/services/usage.py``'s module docstring ("Read-path parity
+follow-up") for the full history, including the two user-facing bugs the
+read-path fix closed.
 """
 
 import logging
