@@ -41,6 +41,17 @@ class User(Base):
         tier: Billing tier — "free", "pro", or "enterprise".
         stripe_customer_id: Stripe customer identifier.
         stripe_subscription_id: Active Stripe subscription identifier.
+        subscription_status: Raw Stripe subscription status string (e.g.
+            "active", "trialing", "past_due", "canceled", "unpaid",
+            "incomplete_expired") as last reported by a
+            ``customer.subscription.updated``/``.deleted`` webhook event.
+            ``None`` if the user has never had a Stripe subscription event.
+        current_period_end: UTC end of the current billing period, as
+            reported by Stripe. ``None`` if unknown/not applicable.
+        cancel_at_period_end: Whether the subscription is scheduled to
+            cancel at the end of the current period (set from a client
+            cancelling via the Stripe billing portal without an immediate
+            cancellation).
         created_at: UTC timestamp when the record was inserted.
     """
 
@@ -59,6 +70,15 @@ class User(Base):
     )
     stripe_subscription_id: Mapped[Optional[str]] = mapped_column(
         String(64), nullable=True
+    )
+    subscription_status: Mapped[Optional[str]] = mapped_column(
+        String(32), nullable=True
+    )
+    current_period_end: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    cancel_at_period_end: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False
     )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False
