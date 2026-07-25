@@ -163,11 +163,10 @@ class DashboardSubscriptionResponse(BaseModel):
     uses, since both deliver the same ``Subscription`` payload shape — and
     this is the handler actually reached by the live webhook route (``POST
     /api/v1/billing/webhooks`` -> ``handle_webhook_event_with_repo``, see
-    ``api/routers/billing.py``). The gap survives only in
-    ``BillingService.handle_webhook_event`` (no ``_with_repo`` suffix), an
-    older in-memory-only method that still does not route ``.created`` at
-    all — but that method is not wired to any router today, so it does not
-    affect what a real Stripe webhook call does.
+    ``api/routers/billing.py``). The older in-memory-only
+    ``BillingService.handle_webhook_event`` (no ``_with_repo`` suffix), which
+    never routed ``.created``, has since been deleted outright — it was wired
+    to no router and referenced by no test, so no gap survives anywhere.
 
     For a user who has never had ANY Stripe subscription event (e.g. still
     on the free tier, never checked out), ``current_period_end``/
