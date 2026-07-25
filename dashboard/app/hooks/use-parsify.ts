@@ -11,6 +11,24 @@ function useToken() {
   return async () => getToken();
 }
 
+/**
+ * Saves a fetched `Blob` to disk via a temporary, invisible `<a download>`
+ * element — the standard client-side pattern for triggering a browser save
+ * dialog from an in-memory response (as opposed to a plain `<a href>` to a
+ * same-origin URL, which isn't available here since the file requires a
+ * Bearer-token-authenticated fetch first).
+ */
+function triggerBrowserDownload(blob: Blob, filename: string): void {
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  URL.revokeObjectURL(url);
+}
+
 // ── User ──────────────────────────────────────────────
 
 interface UserProfile {
@@ -244,6 +262,95 @@ export function useJob(jobId: string) {
   });
 }
 
+// ── Scrape ────────────────────────────────────────────
+
+interface ScrapeJobRequest {
+  url: string;
+  max_pages: number;
+  webhook_url?: string;
+}
+
+interface ScrapeJobResponse {
+  job_id: string;
+  status: string;
+  message: string;
+  created_at: string;
+}
+
+export function useCreateScrapeJob() {
+  const getToken = useToken();
+  const queryClient = useQueryClient();
+
+  return useMutation({
+    mutationFn: async (request: ScrapeJobRequest) => {
+      const token = await getToken();
+      const result = await apiClient.post<ScrapeJobResponse>(
+        "/dashboard/scrape",
+        request,
+        token
+      );
+      if (result.error) throw new Error(result.error.message);
+      return result.data;
+    },
+    onSuccess: () => {
+      // Prefix-matches every `useJobs`/`useJob` query key variant (list
+      // params, individual job ids) so the new job shows up without a
+      // manual refetch — `useJobs`' own 5s polling then takes over while
+      // it's pending/running.
+      queryClient.invalidateQueries({ queryKey: ["dashboard", "jobs"] });
+    },
+  });
+}
+
+// ── Job results & downloads ───────────────────────────
+
+interface JobResult {
+  job_id: string;
+  status: string;
+  total_pages: number;
+  failed_pages: number;
+  output_files: string[];
+  summary: Record<string, unknown> | null;
+  completed_at: string | null;
+}
+
+export function useJobResult(jobId: string) {
+  const getToken = useToken();
+
+  return useQuery({
+    queryKey: ["dashboard", "jobs", jobId, "result"],
+    queryFn: async () => {
+      const token = await getToken();
+      const result = await apiClient.get<JobResult>(
+        `/dashboard/jobs/${jobId}/result`,
+        token
+      );
+      if (result.error) throw new Error(result.error.message);
+      return result.data;
+    },
+    enabled: !!jobId,
+  });
+}
+
+export function useDownloadJobFile() {
+  const getToken = useToken();
+
+  return useMutation({
+    mutationFn: async ({ jobId, file }: { jobId: string; file: string }) => {
+      const token = await getToken();
+      const result = await apiClient.download(
+        `/dashboard/jobs/${jobId}/download`,
+        token,
+        { file },
+        file
+      );
+      if (result.error) throw new Error(result.error.message);
+      triggerBrowserDownload(result.data.blob, result.data.filename);
+      return result.data;
+    },
+  });
+}
+
 // ── Subscription ──────────────────────────────────────
 
 interface Subscription {
@@ -305,4 +412,16 @@ export function useCreatePortalSession() {
   });
 }
 
-export type { UserProfile, ApiKey, CreateKeyResponse, UsageSummary, DailyUsage, Job, JobsResponse, Subscription };
+export type {
+  UserProfile,
+  ApiKey,
+  CreateKeyResponse,
+  UsageSummary,
+  DailyUsage,
+  Job,
+  JobsResponse,
+  ScrapeJobRequest,
+  ScrapeJobResponse,
+  JobResult,
+  Subscription,
+};

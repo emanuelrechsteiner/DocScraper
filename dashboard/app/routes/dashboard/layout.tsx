@@ -2,6 +2,7 @@ import { getAuth } from "@clerk/react-router/ssr.server";
 import { redirect, useLoaderData } from "react-router";
 import { createClerkClient } from "@clerk/react-router/api.server";
 import { Outlet } from "react-router";
+import { Toaster } from "sonner";
 import { AppSidebar } from "~/components/dashboard/app-sidebar";
 import { SiteHeader } from "~/components/dashboard/site-header";
 import { SidebarInset, SidebarProvider } from "~/components/ui/sidebar";
@@ -38,6 +39,7 @@ export default function DashboardLayout() {
         <SiteHeader />
         <Outlet />
       </SidebarInset>
+      <Toaster richColors closeButton />
     </SidebarProvider>
   );
 }

@@ -15,6 +15,7 @@ import { Skeleton } from "~/components/ui/skeleton";
 import { useApiKeys, useDailyUsage, useUsageSummary, useUser } from "~/hooks/use-parsify";
 import { ChartAreaInteractive } from "~/components/dashboard/chart-area-interactive";
 import { ErrorState } from "~/components/dashboard/error-state";
+import { NewScrapeDialog } from "~/components/dashboard/new-scrape-dialog";
 
 function StatCard({
   title,
@@ -147,6 +148,15 @@ export default function DashboardOverview() {
     <div className="flex flex-1 flex-col">
       <div className="@container/main flex flex-1 flex-col gap-2">
         <div className="flex flex-col gap-4 py-4 md:gap-6 md:py-6">
+          <div className="flex items-center justify-between px-4 lg:px-6">
+            <div>
+              <h1 className="text-2xl font-semibold">Overview</h1>
+              <p className="text-muted-foreground text-sm">
+                Your account at a glance.
+              </p>
+            </div>
+            <NewScrapeDialog />
+          </div>
           <SectionCards />
           <div className="px-4 lg:px-6">
             <ChartAreaInteractive />
