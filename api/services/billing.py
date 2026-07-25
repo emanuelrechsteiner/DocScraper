@@ -184,92 +184,21 @@ class BillingService:
         )
         return {"checkout_url": session.url, "session_id": session.id}
 
-    async def handle_webhook_event(
-        self, payload: bytes, signature: str
-    ) -> dict[str, str]:
-        """Process a Stripe webhook event (in-memory user lookup, #28).
-
-        Args:
-            payload: Raw request body bytes.
-            signature: Stripe-Signature header value.
-
-        Returns:
-            Dict with event type and handling result.
-
-        Raises:
-            ValueError: If signature verification fails.
-        """
-        stripe = self._get_stripe()
-
-        if not settings.stripe_webhook_secret:
-            raise ValueError("Stripe webhook secret not configured")
-
-        # Fix 1 (verification): `construct_event` is pure local computation
-        # — an HMAC signature check (`WebhookSignature.verify_header`) plus
-        # `json.loads` on the already-received payload. It performs no
-        # network I/O (confirmed by reading the installed SDK's source via
-        # `inspect.getsource`), so unlike the calls above it does NOT block
-        # the event loop on Stripe's servers and is intentionally left as a
-        # plain synchronous call rather than `asyncio.to_thread(...)`.
-        event = stripe.Webhook.construct_event(
-            payload, signature, settings.stripe_webhook_secret
-        )
-
-        event_type = event["type"]
-        logger.info("Processing Stripe webhook: %s", event_type)
-
-        if event_type == "checkout.session.completed":
-            await self._handle_checkout_completed(event["data"]["object"])
-        elif event_type == "customer.subscription.updated":
-            await self._handle_subscription_updated(event["data"]["object"])
-        elif event_type == "customer.subscription.deleted":
-            await self._handle_subscription_deleted(event["data"]["object"])
-        elif event_type == "invoice.payment_failed":
-            await self._handle_payment_failed(event["data"]["object"])
-        else:
-            logger.debug("Unhandled Stripe event: %s", event_type)
-
-        return {"event_type": event_type, "status": "processed"}
-
-    async def _handle_checkout_completed(self, session: dict[str, Any]) -> None:
-        """Activate subscription after successful checkout."""
-        user_id = session.get("metadata", {}).get("parsify_user_id")
-        tier_str = session.get("metadata", {}).get("tier")
-        subscription_id = session.get("subscription")
-
-        if user_id and tier_str:
-            tier = BillingTier(tier_str)
-            auth_service.update_user(
-                user_id,
-                tier=tier,
-                stripe_subscription_id=subscription_id,
-            )
-            logger.info("Activated %s tier for user %s", tier.value, user_id)
-
-    async def _handle_subscription_updated(
-        self, subscription: dict[str, Any]
-    ) -> None:
-        """Handle subscription changes (upgrades/downgrades)."""
-        customer_id = subscription.get("customer")
-        status = subscription.get("status")
-        logger.info(
-            "Subscription updated for customer %s: status=%s",
-            customer_id,
-            status,
-        )
-
-    async def _handle_subscription_deleted(
-        self, subscription: dict[str, Any]
-    ) -> None:
-        """Downgrade user to free tier when subscription is cancelled."""
-        customer_id = subscription.get("customer")
-        for user in auth_service._users.values():
-            if user.stripe_customer_id == customer_id:
-                user.tier = BillingTier.FREE
-                user.stripe_subscription_id = None
-                logger.info("Downgraded user %s to free tier", user.user_id)
-                break
-
+    # Fix 4 (dead code removal): the in-memory ``handle_webhook_event`` (no
+    # ``_with_repo`` suffix) and its exclusive private helpers
+    # (``_handle_checkout_completed``, ``_handle_subscription_updated``,
+    # ``_handle_subscription_deleted``) were removed here. Verified dead via
+    # `grep -rn "handle_webhook_event\b" api/routers/` (no match — the only
+    # route, `POST /api/v1/billing/webhooks` in api/routers/billing.py, has
+    # always called `handle_webhook_event_with_repo`) and via a full-repo
+    # grep (no test referenced the non-`_with_repo` method either). It also
+    # never handled `customer.subscription.created` (the gap
+    # `handle_webhook_event_with_repo` closed via Fix 6) and had no path to
+    # ever gain one, since it read from `auth_service`'s in-memory user
+    # store rather than Postgres. ``_handle_payment_failed`` below is kept:
+    # unlike the other three, it is also called by
+    # ``handle_webhook_event_with_repo`` (the live, DB-backed path) for
+    # ``invoice.payment_failed``.
     async def _handle_payment_failed(self, invoice: dict[str, Any]) -> None:
         """Log payment failure for monitoring."""
         customer_id = invoice.get("customer")
@@ -391,8 +320,14 @@ class BillingService:
         if not settings.stripe_webhook_secret:
             raise ValueError("Stripe webhook secret not configured")
 
-        # Fix 1 (verification): pure local HMAC + JSON parsing, no network —
-        # see the identical note on the in-memory `handle_webhook_event`.
+        # Fix 1 (verification): `construct_event` is pure local computation
+        # — an HMAC signature check (`WebhookSignature.verify_header`) plus
+        # `json.loads` on the already-received payload. It performs no
+        # network I/O (confirmed by reading the installed SDK's source via
+        # `inspect.getsource`), so unlike the `create_async` calls above it
+        # does NOT block the event loop on Stripe's servers and is
+        # intentionally left as a plain synchronous call rather than
+        # `asyncio.to_thread(...)`.
         event = stripe.Webhook.construct_event(
             payload, signature, settings.stripe_webhook_secret
         )
@@ -408,9 +343,10 @@ class BillingService:
             "customer.subscription.created",
             "customer.subscription.updated",
         ):
-            # Fix 2: previously routed to `_handle_subscription_updated`,
-            # the in-memory-only handler that just logs — plan/tier changes
-            # made via the Stripe billing portal never reached Postgres.
+            # Fix 2: previously routed to the in-memory-only
+            # `_handle_subscription_updated` handler (since removed as dead
+            # code, Fix 4 — it only ever logged) — plan/tier changes made
+            # via the Stripe billing portal never reached Postgres.
             #
             # Fix 6: `customer.subscription.created` — the event Stripe
             # fires when a subscription first comes into existence via
@@ -510,10 +446,11 @@ class BillingService:
         """Persist a ``customer.subscription.created``/``.updated`` event (Fix 2/3/6).
 
         Previously ``.updated`` was routed to the in-memory-only
-        ``_handle_subscription_updated``, which only logged — a plan change
-        made through the Stripe billing portal (``POST
-        /dashboard/billing/portal``) never updated ``user.tier`` in
-        Postgres, silently leaving the customer over- or under-entitled.
+        ``_handle_subscription_updated`` (since removed as dead code, Fix
+        4), which only logged — a plan change made through the Stripe
+        billing portal (``POST /dashboard/billing/portal``) never updated
+        ``user.tier`` in Postgres, silently leaving the customer over- or
+        under-entitled.
         ``.created`` (the event Stripe fires once, when a subscription is
         first created via Checkout) was not routed anywhere at all (Fix 6).
         Both event types deliver the identical ``Subscription`` object
