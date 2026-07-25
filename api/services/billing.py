@@ -404,10 +404,26 @@ class BillingService:
             await self._handle_checkout_completed_db(
                 event["data"]["object"], user_repo
             )
-        elif event_type == "customer.subscription.updated":
+        elif event_type in (
+            "customer.subscription.created",
+            "customer.subscription.updated",
+        ):
             # Fix 2: previously routed to `_handle_subscription_updated`,
             # the in-memory-only handler that just logs — plan/tier changes
             # made via the Stripe billing portal never reached Postgres.
+            #
+            # Fix 6: `customer.subscription.created` — the event Stripe
+            # fires when a subscription first comes into existence via
+            # Checkout — was entirely unhandled. A `Subscription` event
+            # object has the identical shape for `.created` and `.updated`
+            # (same status/price/period fields), so both route through the
+            # exact same handler rather than duplicating the status -> tier
+            # mapping table in a second, potentially-diverging copy. Without
+            # this, a freshly paying customer had `subscription_status`,
+            # `current_period_end`, and `cancel_at_period_end` stuck at
+            # their placeholder defaults until their *next* `.updated`
+            # event (a plan change or trial end) — the dashboard showed
+            # wrong period/cancellation info despite active payment.
             await self._handle_subscription_updated_db(
                 event["data"]["object"], user_repo
             )
@@ -491,13 +507,19 @@ class BillingService:
         subscription: dict[str, Any],
         user_repo: "UserRepository",
     ) -> None:
-        """Persist a ``customer.subscription.updated`` event to the DB (Fix 2/3).
+        """Persist a ``customer.subscription.created``/``.updated`` event (Fix 2/3/6).
 
-        Previously this event was routed to the in-memory-only
+        Previously ``.updated`` was routed to the in-memory-only
         ``_handle_subscription_updated``, which only logged — a plan change
         made through the Stripe billing portal (``POST
         /dashboard/billing/portal``) never updated ``user.tier`` in
         Postgres, silently leaving the customer over- or under-entitled.
+        ``.created`` (the event Stripe fires once, when a subscription is
+        first created via Checkout) was not routed anywhere at all (Fix 6).
+        Both event types deliver the identical ``Subscription`` object
+        shape, so both are handled by this single method rather than
+        maintaining a second, potentially-diverging copy of the status ->
+        tier mapping below.
 
         Status -> tier mapping (the full set of subscription statuses Stripe
         may send is wider; every value below is handled explicitly, anything
@@ -519,6 +541,23 @@ class BillingService:
         3) so the dashboard can show real values instead of the previous
         always-``None``/always-``False`` placeholders.
 
+        Event-ordering / idempotency (Fix 6): Stripe does not guarantee
+        webhook delivery order across event types for the same subscription
+        — a delayed ``.created`` retry can arrive after a later ``.updated``
+        for the same subscription id. Replaying the identical event twice is
+        already a no-op (this method is a pure overwrite from the event
+        payload, deterministic for a given input). To stop a genuinely
+        *stale* event from clobbering newer state, this method skips the
+        write when the incoming snapshot's ``current_period_end`` is older
+        than the value already persisted for this user: Stripe only ever
+        moves a subscription's current period forward (renewal, upgrade,
+        downgrade), never backward, so an older period end is conclusive
+        proof the incoming event predates what is already on file. The
+        guard only fires when *both* values are known — a missing period
+        end (e.g. a terminal status change with no active period, or the
+        very first event for a user with nothing persisted yet) is never
+        treated as evidence of staleness.
+
         Args:
             subscription: The raw Stripe ``Subscription`` event payload.
             user_repo: Database-backed ``UserRepository`` for this request.
@@ -529,8 +568,8 @@ class BillingService:
 
         if not customer_id:
             logger.warning(
-                "customer.subscription.updated event missing customer id "
-                "(subscription %s); ignoring",
+                "customer.subscription.created/updated event missing "
+                "customer id (subscription %s); ignoring",
                 subscription_id,
             )
             return
@@ -538,8 +577,8 @@ class BillingService:
         user = await user_repo.get_by_stripe_customer_id(customer_id)
         if user is None:
             logger.warning(
-                "customer.subscription.updated for unknown Stripe customer "
-                "%s (subscription %s); ignoring",
+                "customer.subscription.created/updated for unknown Stripe "
+                "customer %s (subscription %s); ignoring",
                 customer_id,
                 subscription_id,
             )
@@ -552,6 +591,23 @@ class BillingService:
             else None
         )
         cancel_at_period_end = bool(subscription.get("cancel_at_period_end", False))
+
+        # Fix 6: reject stale/out-of-order events. See docstring above.
+        if (
+            current_period_end is not None
+            and user.current_period_end is not None
+            and current_period_end < user.current_period_end
+        ):
+            logger.info(
+                "Ignoring stale subscription event for customer %s "
+                "(subscription %s): incoming current_period_end=%s "
+                "precedes already-persisted %s",
+                customer_id,
+                subscription_id,
+                current_period_end,
+                user.current_period_end,
+            )
+            return
 
         update_fields: dict[str, Any] = {
             "stripe_subscription_id": subscription_id,

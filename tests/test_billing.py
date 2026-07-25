@@ -847,6 +847,155 @@ class TestSubscriptionUpdatedWebhookPersistsToDb:
 
 
 # ---------------------------------------------------------------------------
+# Fix 6 — customer.subscription.created must persist to the DB
+# ---------------------------------------------------------------------------
+
+
+class TestSubscriptionCreatedWebhookPersistsToDb:
+    """Regression tests for Fix 6.
+
+    Before the fix, ``customer.subscription.created`` — the event Stripe
+    fires when a subscription is first created via Checkout — was not
+    routed anywhere in ``handle_webhook_event_with_repo``. A freshly paying
+    customer therefore had ``subscription_status``/``current_period_end``/
+    ``cancel_at_period_end`` stuck at their placeholder defaults until their
+    *next* ``.updated`` event. These tests send a real
+    ``customer.subscription.created`` event through the full DB-backed
+    webhook path and re-read the user FROM THE DATABASE to prove the write
+    landed, plus an event-ordering test proving a stale ``.created`` cannot
+    clobber a newer ``.updated``.
+    """
+
+    @staticmethod
+    def _install_fake_construct_event(
+        monkeypatch: pytest.MonkeyPatch, fake_event: dict
+    ) -> None:
+        """See the identical helper on TestSubscriptionUpdatedWebhookPersistsToDb."""
+
+        def _fake_construct_event(payload, sig_header, secret, tolerance=300):
+            return fake_event
+
+        monkeypatch.setattr(stripe.Webhook, "construct_event", _fake_construct_event)
+
+    @pytest.mark.asyncio
+    async def test_subscription_created_persists_tier_and_fields(
+        self, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A customer.subscription.created(status=active) event activates
+        the user's tier IN THE DB and persists status/period-end/cancel
+        flag — previously these stayed at their placeholder defaults until
+        a later `.updated` event."""
+        user_repo = UserRepository(db_session)
+        user = await user_repo.create("subcreated-active@example.com")
+        await user_repo.update(user.user_id, stripe_customer_id="cus_test_created")
+        await db_session.commit()
+
+        monkeypatch.setattr(settings, "stripe_webhook_secret", "whsec_fake")
+        monkeypatch.setattr(settings, "stripe_price_pro", "price_pro_created_test")
+
+        fake_event = {
+            "type": "customer.subscription.created",
+            "data": {
+                "object": {
+                    "id": "sub_test_created",
+                    "customer": "cus_test_created",
+                    "status": "active",
+                    "current_period_end": 1893456000,  # 2030-01-01T00:00:00Z
+                    "cancel_at_period_end": False,
+                    "items": {"data": [{"price": {"id": "price_pro_created_test"}}]},
+                }
+            },
+        }
+        self._install_fake_construct_event(monkeypatch, fake_event)
+
+        result = await billing_service.handle_webhook_event_with_repo(
+            payload=b"{}", signature="sig", user_repo=user_repo
+        )
+        assert result["event_type"] == "customer.subscription.created"
+        await db_session.commit()
+
+        updated = await user_repo.get_by_user_id(user.user_id)
+        assert updated is not None
+        assert updated.tier == BillingTier.PRO.value
+        assert updated.subscription_status == "active"
+        assert updated.stripe_subscription_id == "sub_test_created"
+        assert updated.cancel_at_period_end is False
+        assert updated.current_period_end is not None
+        assert updated.current_period_end.year == 2030
+
+    @pytest.mark.asyncio
+    async def test_stale_created_event_does_not_revert_newer_updated_state(
+        self, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Event-ordering robustness: Stripe does not guarantee delivery
+        order. If a `.updated` event (newer current_period_end) is
+        processed first and a delayed `.created` retry for the same
+        subscription (older current_period_end) arrives afterwards, the
+        stale event must NOT revert the already-persisted newer state."""
+        user_repo = UserRepository(db_session)
+        user = await user_repo.create("subcreated-stale@example.com")
+        await user_repo.update(user.user_id, stripe_customer_id="cus_test_stale")
+        await db_session.commit()
+
+        monkeypatch.setattr(settings, "stripe_webhook_secret", "whsec_fake")
+        monkeypatch.setattr(settings, "stripe_price_pro", "price_pro_stale_test")
+        monkeypatch.setattr(
+            settings, "stripe_price_enterprise", "price_ent_stale_test"
+        )
+
+        # Newer event arrives first: upgraded to Enterprise, later period end.
+        newer_event = {
+            "type": "customer.subscription.updated",
+            "data": {
+                "object": {
+                    "id": "sub_test_stale",
+                    "customer": "cus_test_stale",
+                    "status": "active",
+                    "current_period_end": 1893456000,  # 2030-01-01T00:00:00Z
+                    "cancel_at_period_end": False,
+                    "items": {"data": [{"price": {"id": "price_ent_stale_test"}}]},
+                }
+            },
+        }
+        self._install_fake_construct_event(monkeypatch, newer_event)
+        await billing_service.handle_webhook_event_with_repo(
+            payload=b"{}", signature="sig", user_repo=user_repo
+        )
+        await db_session.commit()
+
+        pre_stale = await user_repo.get_by_user_id(user.user_id)
+        assert pre_stale is not None
+        assert pre_stale.tier == BillingTier.ENTERPRISE.value
+
+        # Stale `.created` retry arrives late: older period end, lower tier.
+        stale_event = {
+            "type": "customer.subscription.created",
+            "data": {
+                "object": {
+                    "id": "sub_test_stale",
+                    "customer": "cus_test_stale",
+                    "status": "active",
+                    "current_period_end": 1861920000,  # 2029-01-01T00:00:00Z
+                    "cancel_at_period_end": False,
+                    "items": {"data": [{"price": {"id": "price_pro_stale_test"}}]},
+                }
+            },
+        }
+        self._install_fake_construct_event(monkeypatch, stale_event)
+        await billing_service.handle_webhook_event_with_repo(
+            payload=b"{}", signature="sig", user_repo=user_repo
+        )
+        await db_session.commit()
+
+        after_stale = await user_repo.get_by_user_id(user.user_id)
+        assert after_stale is not None
+        # State from the newer `.updated` must survive the stale `.created`.
+        assert after_stale.tier == BillingTier.ENTERPRISE.value
+        assert after_stale.current_period_end is not None
+        assert after_stale.current_period_end.year == 2030
+
+
+# ---------------------------------------------------------------------------
 # Fix 4 — webhook errors must not leak internal details
 # ---------------------------------------------------------------------------
 
