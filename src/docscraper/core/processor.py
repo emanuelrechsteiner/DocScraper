@@ -644,7 +644,29 @@ class DocumentPostProcessor:
         self.checkpoint_interval = 100  # Save every 100 processed documents
         self.last_checkpoint = 0
         self.processing_start_time = None
-    
+
+    def _relative_to_input_dir(self, file_path: str | Path) -> Path | None:
+        """Compute `file_path` relative to `input_dir`, resolving both sides first.
+
+        A raw (unresolved) containment check silently breaks when one side
+        is relative and the other absolute -- the comparison just evaluates
+        False, and the caller's fallback quietly drops folder-structure
+        metadata for that document (flat filename, `source_folder: 'root'`)
+        with no error raised.
+
+        Args:
+            file_path: Path to a file expected to live under `input_dir`.
+
+        Returns:
+            The path relative to `input_dir` if `file_path` is genuinely
+            nested under it once both are resolved, otherwise `None`.
+        """
+        resolved_input_dir = self.input_dir.resolve()
+        resolved_file = Path(file_path).resolve()
+        if resolved_input_dir not in resolved_file.parents:
+            return None
+        return resolved_file.relative_to(resolved_input_dir)
+
     def save_checkpoint(self, phase: str, additional_data: dict | None = None) -> Path:
         """🛡️ Save processing checkpoint to prevent token loss."""
         import time
@@ -925,7 +947,8 @@ class DocumentPostProcessor:
             # Determine output filename
             if flatten_output:
                 # Create a unique filename that preserves some path info
-                relative_path = Path(doc.file_path).relative_to(self.input_dir) if self.input_dir in Path(doc.file_path).parents else Path(doc.file_path).name
+                relative_to_input = self._relative_to_input_dir(doc.file_path)
+                relative_path = relative_to_input if relative_to_input is not None else Path(doc.file_path).name
                 path_parts = list(relative_path.parts[:-1])  # Exclude filename
                 
                 if path_parts:
@@ -973,7 +996,7 @@ class DocumentPostProcessor:
                 'chunks': len(doc.chunks),
                 'complexity': doc.complexity_score,
                 'dependencies': doc.dependencies,
-                'source_folder': str(Path(doc.file_path).parent.relative_to(self.input_dir)) if self.input_dir in Path(doc.file_path).parents else 'root'
+                'source_folder': str(rel.parent) if (rel := self._relative_to_input_dir(doc.file_path)) is not None else 'root'
             })
         
         # Save summary
