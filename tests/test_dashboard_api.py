@@ -35,7 +35,8 @@ from api.db.models import User
 from api.db.repositories import APIKeyRepository, JobRepository, UserRepository
 from api.db.session import get_db_session
 from api.middleware.clerk_auth import get_dashboard_user
-from api.models.schemas import JobStatus
+from api.models.schemas import BillingTier, JobStatus
+from api.services.usage import TIER_LIMITS
 
 
 # ---------------------------------------------------------------------------
@@ -296,7 +297,18 @@ class TestDashboardUsage:
         """A key minted via POST /dashboard/keys is used to call the scrape
         API, and the resulting usage is visible back through
         GET /dashboard/usage — ties Task 3 (key bootstrap) and Task 4
-        (usage/key_id fix) together end-to-end."""
+        (usage/key_id fix) together end-to-end.
+
+        Expected count is 2, not 1: enforcement (api/middleware/rate_limit.py)
+        has always charged BOTH the ``POST /dashboard/keys`` call itself
+        (Clerk-authenticated, billed against ``user.user_id`` via
+        ``enforce_dashboard_rate_limit``) and the subsequent API-key-borne
+        ``POST /api/v1/scrape`` call to the SAME shared per-user bucket.
+        Before the dashboard usage read-path fix, the display disagreed with
+        this by summing only per-key buckets — so it silently dropped the
+        key-creation call's own contribution and showed 1. Reading the
+        actual enforced ``user.user_id`` bucket now shows the true count.
+        """
         create_resp = await client.post(
             "/api/v1/dashboard/keys", json={"name": "Usage Probe"}
         )
@@ -314,7 +326,52 @@ class TestDashboardUsage:
 
         response = await client.get("/api/v1/dashboard/usage")
         assert response.status_code == 200
-        assert response.json()["data"]["total_requests"] == 1
+        assert response.json()["data"]["total_requests"] == 2
+
+    @pytest.mark.asyncio
+    async def test_usage_reflects_activity_with_no_api_key_at_all(
+        self, client: AsyncClient
+    ) -> None:
+        """Enforcement/display-parity regression (2026-07 fix).
+
+        Rate-limit ENFORCEMENT is keyed on ``User.user_id``
+        (api/middleware/rate_limit.py) — shared between the dashboard and
+        every API key a user owns (ADR-008). This user never creates an API
+        key at all: every request goes through Clerk auth only. Before the
+        fix, GET /dashboard/usage aggregated per ACTIVE API KEY, so a
+        keyless dashboard user always saw an all-zero summary — they could
+        run straight into a 429 while the dashboard insisted they had used
+        nothing. This proves the displayed usage now agrees with what is
+        actually enforced.
+        """
+        scrape_resp = await client.post(
+            "/api/v1/dashboard/scrape", json={"url": "https://docs.example.com"}
+        )
+        assert scrape_resp.status_code == 202
+
+        # usage/daily must also reflect the keyless activity (not a
+        # zero-filled placeholder) — read before the daily-usage GET
+        # itself is recorded, so it reflects exactly the one prior request.
+        daily_resp = await client.get(
+            "/api/v1/dashboard/usage/daily", params={"days": 1}
+        )
+        assert daily_resp.status_code == 200
+        [today] = daily_resp.json()["data"]
+        assert today["request_count"] == 1
+
+        # The summary GET below is itself a tracked dashboard request, so
+        # by the time it runs, both prior requests (scrape + daily-usage
+        # GET) have been recorded.
+        summary_resp = await client.get("/api/v1/dashboard/usage")
+        assert summary_resp.status_code == 200
+        summary = summary_resp.json()["data"]
+        expected_limit = TIER_LIMITS[BillingTier.FREE]["requests_per_hour"]
+        assert summary["total_requests"] == 2
+        assert summary["rate_limit"]["used"] == 2
+        # The limit is the single per-user bucket actually enforced — NOT
+        # scaled by an active-key count (this user has zero keys).
+        assert summary["rate_limit"]["limit"] == expected_limit
+        assert summary["rate_limit"]["remaining"] == expected_limit - 2
 
 
 # ---------------------------------------------------------------------------

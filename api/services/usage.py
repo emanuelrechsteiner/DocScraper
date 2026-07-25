@@ -40,6 +40,21 @@ key. ``api.middleware.usage.UsageTrackingMiddleware`` additionally
 dual-writes under the API key's own ``key_id`` (when one exists) so the
 existing per-key analytics readers (outside this fix's ownership) keep
 working unchanged; see that module's docstring.
+
+Read-path parity follow-up (2026-07): the dual-write above originally
+existed because BOTH ``api/routers/usage.py`` and
+``api/routers/dashboard/usage.py`` read per-key summaries. That is no
+longer true for the dashboard router — it has been migrated to read the
+shared ``user_id`` bucket directly
+(``get_summary(user.user_id, ...)``/``get_daily_breakdown(user.user_id,
+...)``), matching the identity enforcement actually checks; see that
+module's docstring for the two user-facing bugs (an all-zero summary for
+keyless dashboard users, and an inflated displayed limit for users with
+active keys) this closes. The dual-write in ``UsageTrackingMiddleware``
+must still be kept regardless: ``api/routers/usage.py`` (the
+API-key-authenticated surface, unchanged, outside this follow-up's
+ownership boundary) still reads by each individual key's own ``key_id``
+and is now the sole surviving consumer of that per-key bucket.
 """
 
 import logging
