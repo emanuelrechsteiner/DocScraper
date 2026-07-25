@@ -1,7 +1,13 @@
 """Billing router — Stripe checkout and webhooks (#27, #28)."""
 
+import logging
 import uuid
 
+# Top-level import is safe here: we only reference
+# `stripe.SignatureVerificationError` as an exception type below (Fix 4) —
+# no API key or network call is involved, unlike
+# `billing_service._get_stripe()`'s lazy import.
+import stripe
 from fastapi import APIRouter, Depends, HTTPException, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -15,6 +21,8 @@ from ..models.schemas import (
     MetaResponse,
 )
 from ..services.billing import billing_service
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/billing", tags=["billing"])
 
@@ -41,6 +49,9 @@ async def list_plans() -> APIResponse:
                 "max_pages_per_request": p["max_pages_per_request"],
                 "max_concurrent_jobs": p["max_concurrent_jobs"],
                 "price_monthly_cents": p["price_monthly_cents"],
+                # Fix 5: now live-resolved from settings by
+                # billing_service.get_plans() rather than always None.
+                "stripe_price_id": p["stripe_price_id"],
             }
             for p in plans
         ],
@@ -104,6 +115,23 @@ async def stripe_webhook(
 
     Verifies the webhook signature and processes the event.
 
+    Fix 4: the raw exception text from the Stripe SDK is never returned to
+    the (unauthenticated) caller — an attacker sending a malformed payload
+    could otherwise use the error message to fingerprint internal library
+    or version details. Every branch logs the real error server-side (with
+    the request ID for correlation) and returns a fixed, generic message.
+    Three cases are distinguished:
+
+    * Our own pre-flight validation failure (e.g. webhook secret not
+      configured server-side) — a legitimate 400, message is ours to begin
+      with.
+    * An invalid/unverifiable Stripe signature — a legitimate 400 (the
+      caller sent bad input), but with a fixed generic message rather than
+      the raw SDK exception text.
+    * Any other unexpected failure (a bug in our own event handler, a
+      transient DB error, etc.) — not the caller's fault; a 500, also with
+      a fixed generic message.
+
     Args:
         request: Raw HTTP request containing the Stripe event payload.
         db: Injected async database session.
@@ -112,10 +140,13 @@ async def stripe_webhook(
         Acknowledgement dict.
 
     Raises:
-        HTTPException: 400 if signature verification fails.
+        HTTPException: 400 if the request is invalid (missing config,
+            unverifiable signature). 500 if event processing fails
+            unexpectedly after signature verification succeeded.
     """
     payload = await request.body()
     signature = request.headers.get("stripe-signature", "")
+    request_id = getattr(request.state, "request_id", "unknown")
 
     user_repo = UserRepository(db)
     try:
@@ -123,14 +154,41 @@ async def stripe_webhook(
             payload, signature, user_repo=user_repo
         )
     except ValueError as exc:
+        logger.warning(
+            "Stripe webhook rejected (request_id=%s): %s", request_id, exc
+        )
         raise HTTPException(
             status_code=400,
             detail={"code": "WEBHOOK_ERROR", "message": str(exc)},
         ) from exc
-    except Exception as exc:
+    except stripe.SignatureVerificationError as exc:
+        logger.warning(
+            "Stripe webhook signature verification failed (request_id=%s): %s",
+            request_id,
+            exc,
+        )
         raise HTTPException(
             status_code=400,
-            detail={"code": "WEBHOOK_VERIFICATION_FAILED", "message": str(exc)},
+            detail={
+                "code": "WEBHOOK_SIGNATURE_INVALID",
+                "message": "Webhook signature verification failed.",
+            },
+        ) from exc
+    except Exception as exc:
+        logger.error(
+            "Unexpected error processing Stripe webhook (request_id=%s): %s",
+            request_id,
+            exc,
+            exc_info=True,
+        )
+        raise HTTPException(
+            status_code=500,
+            detail={
+                "code": "WEBHOOK_PROCESSING_ERROR",
+                "message": (
+                    "An internal error occurred while processing the webhook."
+                ),
+            },
         ) from exc
 
     return {"status": "ok", "event_type": result["event_type"]}

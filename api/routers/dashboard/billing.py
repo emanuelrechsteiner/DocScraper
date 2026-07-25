@@ -73,15 +73,25 @@ async def get_dashboard_subscription(
         APIResponse wrapping a DashboardSubscriptionResponse.
     """
     user_repo = UserRepository(db)
-    status = await billing_service.get_subscription_status_async(
+    sub_status = await billing_service.get_subscription_status_async(
         user.user_id, user_repo=user_repo
+    )
+
+    # Fix 3: prefer the real Stripe status persisted by the webhook handler
+    # (api/services/billing.py::_handle_subscription_updated_db). Fall back
+    # to the coarse tier-derived active/inactive only for a user who has
+    # never had a Stripe subscription event (e.g. still on the free tier).
+    status_value = user.subscription_status or (
+        "active" if sub_status["is_active"] else "inactive"
     )
 
     return APIResponse(
         data=DashboardSubscriptionResponse(
-            tier=status["tier"],
-            status="active" if status["is_active"] else "inactive",
+            tier=sub_status["tier"],
+            status=status_value,
             stripe_customer_id=user.stripe_customer_id,
+            current_period_end=user.current_period_end,
+            cancel_at_period_end=user.cancel_at_period_end,
         ).model_dump(mode="json"),
         meta=MetaResponse(request_id=f"req_{uuid.uuid4().hex[:12]}"),
     )

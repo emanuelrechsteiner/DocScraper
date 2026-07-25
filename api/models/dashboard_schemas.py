@@ -147,10 +147,17 @@ class DashboardJobsListResponse(BaseModel):
 class DashboardSubscriptionResponse(BaseModel):
     """Current subscription status (matches the ``Subscription`` interface).
 
-    ``current_period_end`` and ``cancel_at_period_end`` are honestly typed
-    as unset: the Stripe webhook handler (api/services/billing.py) does not
-    currently persist either value anywhere, so there is nothing real to
-    report yet. See the accompanying fix report, "OFFENE RISIKEN".
+    ``status``, ``current_period_end``, and ``cancel_at_period_end`` are now
+    persisted from real Stripe ``customer.subscription.updated``/``.deleted``
+    webhook events (``api/services/billing.py::_handle_subscription_updated_db``)
+    rather than being derived/faked. For a user who has never had a Stripe
+    subscription event (e.g. still on the free tier, never checked out),
+    ``current_period_end``/``cancel_at_period_end`` are honestly ``None``/
+    ``False`` — there is genuinely nothing to report — and ``status`` falls
+    back to a coarse "active"/"inactive" derived from tier. See the
+    accompanying fix report, "OFFENE RISIKEN", for the residual gap around
+    ``customer.subscription.created`` (unhandled — status stays coarse
+    between checkout and the first ``.updated`` event).
     """
 
     tier: str

@@ -7,6 +7,7 @@ See ADR-006 for design rationale.
 from __future__ import annotations
 
 import logging
+from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, Optional
 
 from ..config import settings
@@ -58,15 +59,46 @@ class BillingService:
             self._stripe = stripe
         return self._stripe
 
+    # Maps a paid tier to the settings attribute holding its live Stripe
+    # price ID (#26/Fix 5). FREE has no Stripe price and is never a key here.
+    _PRICE_ID_SETTINGS_ATTR: dict[BillingTier, str] = {
+        BillingTier.PRO: "stripe_price_pro",
+        BillingTier.ENTERPRISE: "stripe_price_enterprise",
+    }
+
+    @classmethod
+    def _with_live_price_id(cls, plan: dict[str, Any]) -> dict[str, Any]:
+        """Return a copy of *plan* with ``stripe_price_id`` resolved live.
+
+        ``PLANS`` is built once at import time, but Stripe price IDs are
+        environment configuration (``PARSIFY_STRIPE_PRICE_PRO`` etc.) that
+        can legitimately change after import — most visibly in tests that
+        monkeypatch ``settings``. Resolving here, the same way
+        ``_resolve_tier_from_price_id`` (dashboard checkout router) already
+        does, avoids embedding a second, potentially-stale copy of the price
+        ID inside the static ``PLANS`` list (Fix 5).
+
+        Args:
+            plan: A single entry from ``PLANS``.
+
+        Returns:
+            A shallow copy of *plan* with ``stripe_price_id`` set to the
+            live-configured Stripe price ID, or ``None`` if unset/not
+            applicable to this tier (e.g. FREE).
+        """
+        attr = cls._PRICE_ID_SETTINGS_ATTR.get(plan["tier"])
+        price_id = getattr(settings, attr, "") if attr else ""
+        return {**plan, "stripe_price_id": price_id or None}
+
     def get_plans(self) -> list[dict[str, Any]]:
-        """Return all available billing plans."""
-        return PLANS
+        """Return all available billing plans, with live Stripe price IDs."""
+        return [self._with_live_price_id(plan) for plan in PLANS]
 
     def get_plan(self, tier: BillingTier) -> Optional[dict[str, Any]]:
-        """Return a specific billing plan."""
+        """Return a specific billing plan, with its live Stripe price ID."""
         for plan in PLANS:
             if plan["tier"] == tier:
-                return plan
+                return self._with_live_price_id(plan)
         return None
 
     # ------------------------------------------------------------------
@@ -110,7 +142,17 @@ class BillingService:
 
         customer_id = user.stripe_customer_id
         if customer_id is None:
-            customer = stripe.Customer.create(
+            # Fix 1: awaits the Stripe SDK's own async client method rather
+            # than the blocking `create()` — a slow Stripe response no
+            # longer stalls the whole event loop. Verified on the installed
+            # SDK (stripe==14.4.1): `stripe.Customer.create_async` exists and
+            # returns a real coroutine (confirmed via
+            # `inspect.iscoroutine(stripe.Customer.create_async(...))`).
+            # Async resource methods were introduced in stripe-python 8.10.0
+            # (absent in 8.5.0) — requirements.txt's floor is bumped to
+            # `stripe>=9.0.0` accordingly so this can never resolve to a
+            # pre-async release.
+            customer = await stripe.Customer.create_async(
                 email=user.email,
                 metadata={"parsify_user_id": user_id},
             )
@@ -125,7 +167,7 @@ class BillingService:
         if not price_id:
             raise ValueError(f"No Stripe price configured for tier: {tier}")
 
-        session = stripe.checkout.Session.create(
+        session = await stripe.checkout.Session.create_async(
             customer=customer_id,
             mode="subscription",
             line_items=[{"price": price_id, "quantity": 1}],
@@ -162,6 +204,13 @@ class BillingService:
         if not settings.stripe_webhook_secret:
             raise ValueError("Stripe webhook secret not configured")
 
+        # Fix 1 (verification): `construct_event` is pure local computation
+        # — an HMAC signature check (`WebhookSignature.verify_header`) plus
+        # `json.loads` on the already-received payload. It performs no
+        # network I/O (confirmed by reading the installed SDK's source via
+        # `inspect.getsource`), so unlike the calls above it does NOT block
+        # the event loop on Stripe's servers and is intentionally left as a
+        # plain synchronous call rather than `asyncio.to_thread(...)`.
         event = stripe.Webhook.construct_event(
             payload, signature, settings.stripe_webhook_secret
         )
@@ -284,7 +333,9 @@ class BillingService:
 
         customer_id = user.stripe_customer_id
         if customer_id is None:
-            customer = stripe.Customer.create(
+            # Fix 1: async SDK method — see the equivalent in-memory version
+            # above for the verification evidence.
+            customer = await stripe.Customer.create_async(
                 email=user.email,
                 metadata={"parsify_user_id": user_id},
             )
@@ -299,7 +350,7 @@ class BillingService:
         if not price_id:
             raise ValueError(f"No Stripe price configured for tier: {tier}")
 
-        session = stripe.checkout.Session.create(
+        session = await stripe.checkout.Session.create_async(
             customer=customer_id,
             mode="subscription",
             line_items=[{"price": price_id, "quantity": 1}],
@@ -340,6 +391,8 @@ class BillingService:
         if not settings.stripe_webhook_secret:
             raise ValueError("Stripe webhook secret not configured")
 
+        # Fix 1 (verification): pure local HMAC + JSON parsing, no network —
+        # see the identical note on the in-memory `handle_webhook_event`.
         event = stripe.Webhook.construct_event(
             payload, signature, settings.stripe_webhook_secret
         )
@@ -352,7 +405,12 @@ class BillingService:
                 event["data"]["object"], user_repo
             )
         elif event_type == "customer.subscription.updated":
-            await self._handle_subscription_updated(event["data"]["object"])
+            # Fix 2: previously routed to `_handle_subscription_updated`,
+            # the in-memory-only handler that just logs — plan/tier changes
+            # made via the Stripe billing portal never reached Postgres.
+            await self._handle_subscription_updated_db(
+                event["data"]["object"], user_repo
+            )
         elif event_type == "customer.subscription.deleted":
             await self._handle_subscription_deleted_db(
                 event["data"]["object"], user_repo
@@ -383,12 +441,169 @@ class BillingService:
             )
             logger.info("Activated %s tier for user %s", tier.value, user_id)
 
+    # Stripe subscription statuses that represent access the user is
+    # currently entitled to (Fix 2). See `_handle_subscription_updated_db`
+    # docstring for the full status -> tier mapping table and rationale.
+    _ENTITLED_STATUSES: frozenset[str] = frozenset({"active", "trialing", "past_due"})
+    # Stripe subscription statuses that represent access that has
+    # conclusively ended — always downgrade to FREE.
+    _TERMINATED_STATUSES: frozenset[str] = frozenset(
+        {"canceled", "unpaid", "incomplete_expired"}
+    )
+
+    @staticmethod
+    def _resolve_tier_from_subscription(
+        subscription: dict[str, Any],
+    ) -> Optional[BillingTier]:
+        """Resolve the BillingTier a Stripe subscription object represents.
+
+        Reads the price ID off the subscription's first line item and maps
+        it to a tier via the same ``PARSIFY_STRIPE_PRICE_*`` settings
+        ``_resolve_tier_from_price_id`` (dashboard checkout router) already
+        uses. FREE has no Stripe price and therefore never matches here.
+
+        Args:
+            subscription: The raw Stripe ``Subscription`` event payload.
+
+        Returns:
+            The matching BillingTier, or ``None`` if the price ID is
+            missing or does not match any configured tier (e.g. a
+            legacy/unrecognized price) — callers must not guess in that
+            case; they should leave the user's current tier unchanged and
+            log a warning.
+        """
+        items = subscription.get("items", {}).get("data", [])
+        if not items:
+            return None
+        price = items[0].get("price") or {}
+        price_id = price.get("id") if isinstance(price, dict) else price
+        if not price_id:
+            return None
+        price_map = {
+            settings.stripe_price_pro: BillingTier.PRO,
+            settings.stripe_price_enterprise: BillingTier.ENTERPRISE,
+        }
+        price_map.pop("", None)
+        return price_map.get(price_id)
+
+    async def _handle_subscription_updated_db(
+        self,
+        subscription: dict[str, Any],
+        user_repo: "UserRepository",
+    ) -> None:
+        """Persist a ``customer.subscription.updated`` event to the DB (Fix 2/3).
+
+        Previously this event was routed to the in-memory-only
+        ``_handle_subscription_updated``, which only logged — a plan change
+        made through the Stripe billing portal (``POST
+        /dashboard/billing/portal``) never updated ``user.tier`` in
+        Postgres, silently leaving the customer over- or under-entitled.
+
+        Status -> tier mapping (the full set of subscription statuses Stripe
+        may send is wider; every value below is handled explicitly, anything
+        else is logged and left untouched as a transient pre-activation
+        state — e.g. ``incomplete``, which ``checkout.session.completed``
+        already covers once the first payment succeeds):
+
+        | Stripe ``status``   | Tier persisted                          | Why                                                                                          |
+        |----------------------|------------------------------------------|-----------------------------------------------------------------------------------------------|
+        | ``active``           | Derived from the subscription's price ID | Fully paid and current.                                                                       |
+        | ``trialing``         | Derived from the subscription's price ID | A trial grants the selected tier — that is the point of a trial.                              |
+        | ``past_due``         | Derived from the subscription's price ID | Grace period: Stripe is still auto-retrying the card; downgrading on the first missed charge punishes a transient decline. |
+        | ``canceled``         | ``FREE``                                 | Subscription conclusively ended.                                                              |
+        | ``unpaid``           | ``FREE``                                 | Stripe's payment retries are exhausted; no further attempts will be made.                     |
+        | ``incomplete_expired`` | ``FREE``                               | The first invoice was never paid within the window — the subscription never actually started. |
+
+        Also persists ``subscription_status`` (the raw Stripe status
+        string), ``current_period_end``, and ``cancel_at_period_end`` (Fix
+        3) so the dashboard can show real values instead of the previous
+        always-``None``/always-``False`` placeholders.
+
+        Args:
+            subscription: The raw Stripe ``Subscription`` event payload.
+            user_repo: Database-backed ``UserRepository`` for this request.
+        """
+        customer_id = subscription.get("customer")
+        status = subscription.get("status")
+        subscription_id = subscription.get("id")
+
+        if not customer_id:
+            logger.warning(
+                "customer.subscription.updated event missing customer id "
+                "(subscription %s); ignoring",
+                subscription_id,
+            )
+            return
+
+        user = await user_repo.get_by_stripe_customer_id(customer_id)
+        if user is None:
+            logger.warning(
+                "customer.subscription.updated for unknown Stripe customer "
+                "%s (subscription %s); ignoring",
+                customer_id,
+                subscription_id,
+            )
+            return
+
+        period_end_ts = subscription.get("current_period_end")
+        current_period_end: Optional[datetime] = (
+            datetime.fromtimestamp(period_end_ts, tz=timezone.utc)
+            if period_end_ts is not None
+            else None
+        )
+        cancel_at_period_end = bool(subscription.get("cancel_at_period_end", False))
+
+        update_fields: dict[str, Any] = {
+            "stripe_subscription_id": subscription_id,
+            "subscription_status": status,
+            "current_period_end": current_period_end,
+            "cancel_at_period_end": cancel_at_period_end,
+        }
+
+        if status in self._ENTITLED_STATUSES:
+            tier = self._resolve_tier_from_subscription(subscription)
+            if tier is None:
+                logger.warning(
+                    "customer.subscription.updated (status=%s) for customer "
+                    "%s has no recognized Stripe price id; tier left "
+                    "unchanged (currently %s)",
+                    status,
+                    customer_id,
+                    user.tier,
+                )
+            else:
+                update_fields["tier"] = tier.value
+        elif status in self._TERMINATED_STATUSES:
+            update_fields["tier"] = BillingTier.FREE.value
+        else:
+            logger.info(
+                "customer.subscription.updated status=%s for customer %s is "
+                "a transient/unhandled state; tier left unchanged",
+                status,
+                customer_id,
+            )
+
+        await user_repo.update(user.user_id, **update_fields)
+        logger.info(
+            "Persisted subscription update for user %s: status=%s tier=%s",
+            user.user_id,
+            status,
+            update_fields.get("tier", user.tier),
+        )
+
     async def _handle_subscription_deleted_db(
         self,
         subscription: dict[str, Any],
         user_repo: "UserRepository",
     ) -> None:
-        """Downgrade user to free tier when subscription is cancelled (DB-backed)."""
+        """Downgrade user to free tier when subscription is cancelled (DB-backed).
+
+        Also clears the Fix 3 subscription fields (``subscription_status``
+        set to ``"canceled"``, ``current_period_end``/
+        ``cancel_at_period_end`` reset) — once the subscription object is
+        deleted there is no period to report, and leaving stale values
+        behind would misrepresent the account as still having one.
+        """
         customer_id = subscription.get("customer")
         if customer_id:
             user = await user_repo.get_by_stripe_customer_id(customer_id)
@@ -397,6 +612,9 @@ class BillingService:
                     user.user_id,
                     tier=BillingTier.FREE.value,
                     stripe_subscription_id=None,
+                    subscription_status="canceled",
+                    current_period_end=None,
+                    cancel_at_period_end=False,
                 )
                 logger.info(
                     "Downgraded user %s to free tier", user.user_id
@@ -442,7 +660,11 @@ class BillingService:
                 "No billing account found for this user. Start a checkout first."
             )
 
-        session = stripe.billing_portal.Session.create(
+        # Fix 1: this call was not in the audit's explicit line list (it's
+        # part of the just-added dashboard portal endpoint) but is the same
+        # blocking-network-call-in-`async def` bug — fixed for the same
+        # reason and with the same evidence as the calls above.
+        session = await stripe.billing_portal.Session.create_async(
             customer=user.stripe_customer_id,
             return_url=return_url,
         )
