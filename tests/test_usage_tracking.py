@@ -12,12 +12,22 @@ Fix 3 covers ``api.services.usage.UsageService``'s move to a Redis-backed
 hourly counter (for correctness across multiple worker processes), with an
 explicitly logged — never silent — degradation to an in-process counter
 when Redis is unreachable.
+
+Fix 4 covers ``pages_scraped`` being structurally always zero: it was only
+ever known at HTTP-request time (via ``record()``, called from
+``UsageTrackingMiddleware``), never once the worker actually finished
+scraping. ``TestWorkerRecordsPageUsage`` below runs a job through the real
+``api.workers.scrape_worker.run_scrape_job`` path (with only the
+network/Playwright-touching ``ScraperService.start_scrape`` mocked) and
+proves the completed job's page count reaches the owning user's usage
+summary — for both the dashboard-owned and API-key-owned job shapes.
 """
 
 from __future__ import annotations
 
 import ipaddress
 import logging
+from pathlib import Path
 from uuid import uuid4
 
 import fakeredis
@@ -25,15 +35,18 @@ import pytest
 import pytest_asyncio
 import redis.exceptions
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.pool import StaticPool
 
 from api.app import create_app
-from api.db.models import User
-from api.db.repositories import APIKeyRepository, UserRepository
+from api.db.models import Base, User
+from api.db.repositories import APIKeyRepository, JobRepository, UserRepository
 from api.db.session import get_db_session
 from api.middleware.clerk_auth import get_dashboard_user
 from api.models.schemas import BillingTier
+from api.services.scraper_service import ScraperService
 from api.services.usage import TIER_LIMITS, UsageService, usage_service
+from api.workers.scrape_worker import run_scrape_job
 
 
 # ---------------------------------------------------------------------------
@@ -328,3 +341,209 @@ class TestStartupFailsLoudWithoutRedis:
             lambda *a, **kw: _FakeAsyncRedisClient(should_fail=False),
         )
         await _verify_redis_reachable_or_fail()  # must not raise
+
+
+# ---------------------------------------------------------------------------
+# Fix 4 — pages_scraped was structurally always zero; the worker now
+# attributes a completed job's page count to the owning user's usage bucket
+# ---------------------------------------------------------------------------
+
+
+@pytest_asyncio.fixture
+async def worker_db(monkeypatch: pytest.MonkeyPatch) -> AsyncSession:
+    """Bind ``api.workers.scrape_worker``'s ``async_session_factory()`` to a
+    shared in-memory SQLite DB, and yield a session for test setup.
+
+    ``run_scrape_job`` runs outside any FastAPI request and creates its OWN
+    database session via the module-level ``async_session_factory()`` — it
+    does not accept an injected session the way route handlers do. A plain
+    ``sqlite+aiosqlite:///:memory:`` engine gives every new connection a
+    fresh, empty database, which would make the worker's own session blind
+    to rows this fixture creates. ``StaticPool`` keeps every connection
+    (this fixture's setup session AND the worker's own session) on the same
+    shared in-memory database instead — mirrors the ``db_session`` fixture
+    in ``tests/conftest.py`` plus the ``StaticPool`` addition needed for
+    cross-session visibility.
+    """
+    import json as _json
+
+    from sqlalchemy.dialects import sqlite as _sqlite_dialect
+
+    if not hasattr(_sqlite_dialect.base.SQLiteTypeCompiler, "visit_JSONB"):
+        _sqlite_dialect.base.SQLiteTypeCompiler.visit_JSONB = (  # type: ignore[attr-defined]
+            lambda self, type_, **kw: "TEXT"
+        )
+
+    engine = create_async_engine(
+        "sqlite+aiosqlite:///:memory:",
+        echo=False,
+        json_serializer=_json.dumps,
+        json_deserializer=_json.loads,
+        poolclass=StaticPool,
+        connect_args={"check_same_thread": False},
+    )
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+
+    maker = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+    monkeypatch.setattr("api.workers.scrape_worker.async_session_factory", lambda: maker)
+
+    async with maker() as session:
+        yield session
+        await session.close()
+
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.drop_all)
+    await engine.dispose()
+
+
+def _fake_start_scrape(pages_scraped: int, pages_failed: int = 0):
+    """Build a fake ``ScraperService.start_scrape`` matching the real
+    method's return shape, without touching the network or Playwright."""
+
+    async def _fake(
+        self: ScraperService,
+        url: str,
+        max_pages: int = 100,
+        job_id: str | None = None,
+    ) -> dict[str, object]:
+        return {
+            "pages_scraped": pages_scraped,
+            "pages_failed": pages_failed,
+            "output_dir": f"/tmp/fake-scrape-output/{job_id}",
+            "visited_urls": [f"{url}/page-{i}" for i in range(pages_scraped)],
+            "failed_urls": [f"{url}/bad-{i}" for i in range(pages_failed)],
+        }
+
+    return _fake
+
+
+class TestWorkerRecordsPageUsage:
+    """Regression tests for Fix 4.
+
+    See ``api.services.usage.UsageService.record_job_pages`` and
+    ``api.workers.scrape_worker._resolve_billing_user_id`` for the
+    production code these exercise.
+    """
+
+    @pytest.mark.asyncio
+    async def test_dashboard_job_completion_records_pages_for_owning_user(
+        self,
+        worker_db: AsyncSession,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+    ) -> None:
+        """A dashboard-owned job (``owner_user_id``) that completes
+        attributes its ``pages_scraped`` count to that same user's usage
+        summary — previously ALWAYS zero regardless of how much scraping
+        actually happened, since no code path ever passed a non-zero
+        ``pages_count`` into ``UsageService.record()``."""
+        monkeypatch.chdir(tmp_path)  # keep ScraperService()'s default output
+        # dir out of the repo working tree — start_scrape itself is mocked
+        # below, but ScraperService.__init__ still really creates its
+        # output_base_dir.
+
+        user_repo = UserRepository(worker_db)
+        user = await user_repo.create(f"worker-dash-{uuid4().hex[:8]}@example.com")
+        job_repo = JobRepository(worker_db)
+        job = await job_repo.create(
+            url="https://docs.example.com",
+            owner_user_id=user.user_id,
+        )
+        await worker_db.commit()
+
+        monkeypatch.setattr(
+            ScraperService,
+            "start_scrape",
+            _fake_start_scrape(pages_scraped=12, pages_failed=2),
+        )
+
+        pre_summary = usage_service.get_summary(user.user_id, BillingTier.FREE)
+        assert pre_summary["pages_scraped"] == 0
+
+        result = await run_scrape_job(ctx={}, job_id=job.job_id)
+        assert result["pages_scraped"] == 12
+
+        summary = usage_service.get_summary(user.user_id, BillingTier.FREE)
+        # Exactly the successfully-scraped count (12), never pages_failed
+        # (2) folded in — see record_job_pages' docstring for why.
+        assert summary["pages_scraped"] == 12
+
+    @pytest.mark.asyncio
+    async def test_api_key_job_completion_records_pages_for_owning_user(
+        self,
+        worker_db: AsyncSession,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+    ) -> None:
+        """An API-key-owned job (``owner_key_id`` only, no ``owner_user_id``)
+        resolves to the SAME billing identity (``User.user_id``) enforcement
+        already uses for that key — not the raw ``key_id`` — proving the
+        dashboard and API-key surfaces share one usage bucket for pages,
+        exactly as they already do for request-count enforcement (ADR-008)."""
+        monkeypatch.chdir(tmp_path)
+
+        user_repo = UserRepository(worker_db)
+        user = await user_repo.create(f"worker-key-{uuid4().hex[:8]}@example.com")
+        key_repo = APIKeyRepository(worker_db)
+        api_key, _raw_key = await key_repo.create(user.user_id, "worker-test-key")
+        job_repo = JobRepository(worker_db)
+        job = await job_repo.create(
+            url="https://docs.example.com",
+            owner_key_id=api_key.key_id,
+        )
+        await worker_db.commit()
+
+        monkeypatch.setattr(
+            ScraperService, "start_scrape", _fake_start_scrape(pages_scraped=5)
+        )
+
+        await run_scrape_job(ctx={}, job_id=job.job_id)
+
+        summary = usage_service.get_summary(user.user_id, BillingTier.FREE)
+        assert summary["pages_scraped"] == 5
+
+    @pytest.mark.asyncio
+    async def test_failed_job_does_not_silently_book_zero_pages(
+        self,
+        worker_db: AsyncSession,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """A job that raises before completion is NOT recorded as "0 pages
+        scraped" through record_job_pages — the worker has no reliable
+        partial-progress count once ScraperService.start_scrape raises, so
+        per fail-loud.md it must not guess. The gap is instead observable
+        via an explicit log line."""
+        monkeypatch.chdir(tmp_path)
+
+        user_repo = UserRepository(worker_db)
+        user = await user_repo.create(f"worker-fail-{uuid4().hex[:8]}@example.com")
+        job_repo = JobRepository(worker_db)
+        job = await job_repo.create(
+            url="https://docs.example.com",
+            owner_user_id=user.user_id,
+        )
+        await worker_db.commit()
+
+        async def _boom(
+            self: ScraperService,
+            url: str,
+            max_pages: int = 100,
+            job_id: str | None = None,
+        ) -> dict[str, object]:
+            raise RuntimeError("simulated scraper crash mid-run")
+
+        monkeypatch.setattr(ScraperService, "start_scrape", _boom)
+
+        with caplog.at_level(logging.INFO, logger="api.workers.scrape_worker"):
+            result = await run_scrape_job(ctx={}, job_id=job.job_id)
+
+        assert "error" in result
+        summary = usage_service.get_summary(user.user_id, BillingTier.FREE)
+        assert summary["pages_scraped"] == 0
+        assert any(
+            "intentionally left unrecorded" in record.message
+            for record in caplog.records
+        )

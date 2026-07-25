@@ -55,6 +55,16 @@ must still be kept regardless: ``api/routers/usage.py`` (the
 API-key-authenticated surface, unchanged, outside this follow-up's
 ownership boundary) still reads by each individual key's own ``key_id``
 and is now the sole surviving consumer of that per-key bucket.
+
+Fix 4 (pages_scraped was structurally always zero): ``pages_scraped`` in
+``get_summary``/``get_daily_breakdown`` was always ``0`` because ``record()``
+is only ever called from ``UsageTrackingMiddleware`` at HTTP-request time,
+before any page has been scraped — the count is only known once
+``api.workers.scrape_worker.run_scrape_job`` finishes. ``record_job_pages()``
+lets the worker attribute a completed job's page count to the owning user
+without touching the request-counting state ``record()`` also updates (see
+that method's docstring for why a second call to ``record()`` itself would
+have double-counted the job as two requests).
 """
 
 import logging
@@ -310,6 +320,86 @@ class UsageService:
             # (logged) to the in-process counter above, which was already
             # updated unconditionally.
             self._redis_incr(key_id, now)
+
+    def record_job_pages(
+        self,
+        user_id: str,
+        pages_count: int,
+        job_id: str,
+        job_status: str = "completed",
+    ) -> None:
+        """Attribute pages consumed by a finished background job to a user.
+
+        Structural gap this closes (Fix 4): ``record()`` above is only ever
+        called from ``api.middleware.usage.UsageTrackingMiddleware``, which
+        runs at HTTP-request time — but a scrape job returns its 202
+        immediately and the real page count is only known much later, once
+        ``api.workers.scrape_worker.run_scrape_job`` finishes. Before this
+        method existed, no code path ever passed a non-zero ``pages_count``
+        to ``record()``, so ``get_summary``'s ``pages_scraped`` and
+        ``get_daily_breakdown``'s ``pages_scraped`` were structurally always
+        ``0`` regardless of how much scraping actually happened.
+
+        Deliberately NOT implemented as a call to ``record()``: that method
+        also increments the hourly/Redis counters that back
+        ``check_rate_limit``/``check_overage``. Those already counted this
+        job once, at submission time (the request that returned 202).
+        Calling ``record()`` again here would silently double-count a single
+        job as two requests against the caller's hourly quota. This method
+        only ever touches the page-count-bearing state (``_records``, which
+        ``get_summary`` sums, and the daily ``"pages"`` bucket
+        ``get_daily_breakdown`` reads) — never ``_hourly_counts`` or Redis.
+
+        What is counted (see the caller in ``api.workers.scrape_worker`` for
+        the full rationale): only *successfully scraped* pages of a job that
+        reached ``JobStatus.COMPLETED``. Pages that failed to fetch within
+        an otherwise-successful job are not billed — the user received no
+        content for them. Jobs that end in ``JobStatus.FAILED`` are never
+        passed to this method at all: the worker has no reliable
+        partial-progress count to report once
+        ``ScraperService.start_scrape`` raises (the in-progress scraper
+        instance and its partial ``visited_urls`` are local to that method
+        and never returned on exception), so guessing a number — including
+        a silent ``0`` — would misrepresent an unknown quantity as a known
+        one. The worker instead logs that gap explicitly (fail-loud.md)
+        rather than calling this method with a fabricated count.
+
+        Args:
+            user_id: Resolved ``User.user_id`` — the same billing identity
+                ``check_rate_limit``/``check_overage`` enforce against (see
+                module docstring's Fix 2), never a raw API key, job id, or
+                any other proxy identifier.
+            pages_count: Number of successfully scraped pages to attribute.
+            job_id: The job this count came from — logged only, not used as
+                a key.
+            job_status: Informational label for the log line and the
+                recorded entry's synthetic endpoint
+                (``worker:scrape_job:<job_status>``). Callers should only
+                ever pass ``"completed"`` today — see "What is counted"
+                above for why failed jobs never reach this method.
+        """
+        now = datetime.now(timezone.utc)
+        entry = UsageEntry(
+            timestamp=now,
+            endpoint=f"worker:scrape_job:{job_status}",
+            method="JOB",
+            status_code=200,
+            response_time_ms=0.0,
+            key_id=user_id,
+            pages_count=pages_count,
+        )
+        self._records.append(entry)
+
+        day_key = f"{user_id}:{now.strftime('%Y-%m-%d')}"
+        self._daily_counts[day_key]["pages"] += pages_count
+
+        logger.info(
+            "Recorded %d page(s) consumed by user %s from job %s (status=%s)",
+            pages_count,
+            user_id,
+            job_id,
+            job_status,
+        )
 
     def get_hourly_count(self, key_id: str) -> int:
         """Get the request count for the current hour.

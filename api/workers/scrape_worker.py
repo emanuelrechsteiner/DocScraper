@@ -6,6 +6,16 @@ in the background. Workers are managed by ARQ (Redis-backed).
 Workers run outside of the FastAPI request context, so they create
 their own database sessions via ``async_session_factory()``.
 
+Fix 4: ``run_scrape_job`` is also where a completed job's page count is
+attributed to the owning user's usage bucket
+(``api.services.usage.UsageService.record_job_pages``) — the HTTP-request
+middleware that records everything else about usage
+(``api.middleware.usage.UsageTrackingMiddleware``) runs at submission time,
+before any page has been scraped, so it can never know this number. See
+``_resolve_billing_user_id`` for how a job's owner (dashboard user or
+API-key) is mapped to the same ``User.user_id`` bucket rate-limit
+enforcement uses.
+
 See ADR-003 for design rationale.
 
 Usage:
@@ -14,17 +24,75 @@ Usage:
 
 import logging
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Optional
+
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..config import settings
 from ..db.engine import async_session_factory
+from ..db.models import APIKey, Job
 from ..db.repositories import JobRepository
 from ..models.schemas import JobStatus
 from ..security.path_guard import resolve_within_base
 from ..security.url_guard import validate_public_url
+from ..services.usage import usage_service
 from ..services.webhook import webhook_service
 
 logger = logging.getLogger(__name__)
+
+
+async def _resolve_billing_user_id(job: Job, session: AsyncSession) -> Optional[str]:
+    """Resolve the ``User.user_id`` usage should attribute *job* to.
+
+    Mirrors the identity resolution ``api.middleware.rate_limit`` performs
+    at request time (ADR-008), so a job's page consumption lands in the
+    same bucket its submission was rate-limited against:
+
+    * A dashboard-submitted job already carries ``owner_user_id`` directly.
+    * An API-key-submitted job carries only the key's own ``owner_key_id``
+      (the key's public ``key_id``, not a user id) and must be resolved to
+      that key's owning user — the same ``APIKey.user_id`` column
+      ``api.middleware.rate_limit.enforce_api_key_rate_limit`` reads for
+      the equivalent HTTP-path resolution.
+
+    Args:
+        job: The job whose owner is being resolved.
+        session: Active async DB session for this worker run (reused, no
+            new connection).
+
+    Returns:
+        The resolved ``User.user_id``, or ``None`` if neither owner field
+        is set, or ``owner_key_id`` no longer matches any API key (e.g. the
+        key was deleted after the job was submitted). Callers must not
+        guess an identity in that case — see fail-loud.md.
+    """
+    if job.owner_user_id:
+        return job.owner_user_id
+
+    if job.owner_key_id:
+        result = await session.execute(
+            select(APIKey).where(APIKey.key_id == job.owner_key_id)
+        )
+        api_key = result.scalar_one_or_none()
+        if api_key is not None:
+            return api_key.user_id
+        logger.error(
+            "Job %s owner_key_id=%s no longer matches any API key; cannot "
+            "resolve a billing identity for its page usage. Pages are NOT "
+            "silently attributed to any user's bucket.",
+            job.job_id,
+            job.owner_key_id,
+        )
+        return None
+
+    logger.error(
+        "Job %s has neither owner_key_id nor owner_user_id set; cannot "
+        "resolve a billing identity for its page usage. Pages are NOT "
+        "silently attributed to any user's bucket.",
+        job.job_id,
+    )
+    return None
 
 
 async def run_scrape_job(ctx: dict[str, Any], job_id: str) -> dict[str, Any]:
@@ -85,11 +153,26 @@ async def run_scrape_job(ctx: dict[str, Any], job_id: str) -> dict[str, Any]:
                 progress=100.0,
             )
             await session.commit()
+            pages_scraped = result.get("pages_scraped", 0)
             logger.info(
                 "Scrape job %s completed: %d pages",
                 job_id,
-                result.get("pages_scraped", 0),
+                pages_scraped,
             )
+
+            # Fix 4 (#pages_scraped structurally always zero): this is the
+            # only point in the system where the real page count is known —
+            # see UsageService.record_job_pages for why it must attribute
+            # only *successfully scraped* pages (not pages_failed) and why
+            # it cannot reuse record()'s request-counting path.
+            billing_user_id = await _resolve_billing_user_id(job, session)
+            if billing_user_id is not None:
+                usage_service.record_job_pages(
+                    user_id=billing_user_id,
+                    pages_count=pages_scraped,
+                    job_id=job_id,
+                    job_status="completed",
+                )
 
             webhook_url = job.webhook_url
             if webhook_url:
@@ -113,6 +196,20 @@ async def run_scrape_job(ctx: dict[str, Any], job_id: str) -> dict[str, Any]:
             await session.commit()
             logger.error(
                 "Scrape job %s failed: %s", job_id, error_msg, exc_info=True
+            )
+            # Fix 4: deliberately NOT recording any page usage here. The
+            # scraper instance and its partial visited_urls are local to
+            # ScraperService.start_scrape and are never returned once it
+            # raises, so this worker has no reliable partial-progress count
+            # -- neither the true count nor 0 is knowable with confidence.
+            # Per fail-loud.md, an unknown quantity must not be silently
+            # booked as zero; this log line is the observable record of the
+            # gap instead. See UsageService.record_job_pages docstring.
+            logger.info(
+                "Scrape job %s failed before completion; page usage is "
+                "intentionally left unrecorded (no partial-progress "
+                "visibility from the scraper on exception).",
+                job_id,
             )
 
             webhook_url = job.webhook_url
