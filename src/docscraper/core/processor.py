@@ -182,6 +182,15 @@ class DocumentStructurer:
     """Structures documents into hierarchical chunks optimized for embeddings."""
     
     def __init__(self, chunk_size: int = 1000, chunk_overlap: int = 200):
+        if chunk_overlap >= chunk_size:
+            raise ValueError(
+                f"chunk_overlap ({chunk_overlap}) must be less than "
+                f"chunk_size ({chunk_size}) -- an overlap that is equal to "
+                "or larger than the chunk size leaves current_size >= "
+                "chunk_size immediately after the overlap reset, producing "
+                "a new near-identical chunk for almost every remaining "
+                "word (quadratic chunk-count explosion)."
+            )
         self.chunk_size = chunk_size
         self.chunk_overlap = chunk_overlap
         self.section_patterns = {
