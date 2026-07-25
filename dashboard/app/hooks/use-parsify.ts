@@ -206,8 +206,12 @@ export function useJobs(params?: {
     },
     refetchInterval: (query) => {
       const data = query.state.data;
-      if (!data) return false;
-      const hasActive = data.jobs.some(
+      // Defensive: `data.jobs` is not guaranteed to exist (e.g. an
+      // unexpected response shape) — a plain `data.jobs.some(...)` throws
+      // `TypeError: Cannot read properties of undefined (reading 'some')`
+      // inside this TanStack Query-internal callback, outside any React
+      // error boundary. Endpoint paths are intentionally left untouched.
+      const hasActive = data?.jobs?.some(
         (j: Job) => j.status === "pending" || j.status === "running"
       );
       return hasActive ? 5000 : false;

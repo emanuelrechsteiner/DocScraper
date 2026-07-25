@@ -132,7 +132,12 @@ class Job(Base):
         error_message: Human-readable error if the job failed.
         output_files: JSONB list of output file paths/URLs.
         summary: JSONB arbitrary result metadata.
-        owner_key_id: API key that submitted the job.
+        owner_key_id: API key that submitted the job (set for jobs submitted
+            through the API-key-authenticated surface, e.g. POST /scrape).
+        owner_user_id: Public user_id that submitted the job directly through
+            the Clerk-authenticated dashboard (ADR-008), set instead of
+            ``owner_key_id`` when there is no API key involved. A job has
+            exactly one of the two set, never both.
     """
 
     __tablename__ = "jobs"
@@ -161,11 +166,13 @@ class Job(Base):
     output_files: Mapped[Optional[Any]] = mapped_column(JSONB, nullable=True)
     summary: Mapped[Optional[Any]] = mapped_column(JSONB, nullable=True)
     owner_key_id: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    owner_user_id: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
 
     __table_args__ = (
         Index("ix_jobs_job_id", "job_id"),
         Index("ix_jobs_owner_key_id", "owner_key_id"),
         Index("ix_jobs_owner_key_id_status", "owner_key_id", "status"),
+        Index("ix_jobs_owner_user_id", "owner_user_id"),
     )
 
     def __repr__(self) -> str:

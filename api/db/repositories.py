@@ -14,7 +14,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -379,6 +379,7 @@ class JobRepository:
         output_format: str = "markdown",
         webhook_url: Optional[str] = None,
         owner_key_id: Optional[str] = None,
+        owner_user_id: Optional[str] = None,
     ) -> Job:
         """Persist a new job record.
 
@@ -388,7 +389,10 @@ class JobRepository:
             max_pages: Upper bound on pages to scrape.
             output_format: Desired output format string.
             webhook_url: Optional callback URL for completion events.
-            owner_key_id: API key that submitted the job.
+            owner_key_id: API key that submitted the job (API-key surface).
+            owner_user_id: User that submitted the job directly through the
+                Clerk-authenticated dashboard (ADR-008). Callers should set
+                exactly one of *owner_key_id* / *owner_user_id*, never both.
 
         Returns:
             The persisted ``Job`` ORM object with status ``"pending"``.
@@ -403,6 +407,7 @@ class JobRepository:
             output_format=output_format,
             webhook_url=webhook_url,
             owner_key_id=owner_key_id,
+            owner_user_id=owner_user_id,
             created_at=datetime.now(timezone.utc),
         )
         self._session.add(job)
@@ -512,6 +517,92 @@ class JobRepository:
         await self._session.delete(job)
         await self._session.flush()
         return True
+
+    @staticmethod
+    def _owner_clause(user_id: str, key_ids: Optional[list[str]]):
+        """Build the SQLAlchemy predicate for "owned by this dashboard user".
+
+        A job is owned by a dashboard user if it was submitted directly
+        through the dashboard (``owner_user_id``) OR through any API key
+        belonging to that user (``owner_key_id`` in *key_ids*) — the two
+        surfaces resolve to the same underlying ``User`` per ADR-008.
+
+        Args:
+            user_id: Public user identifier.
+            key_ids: API key IDs owned by *user_id*, or ``None``/empty if the
+                user has no keys.
+
+        Returns:
+            A SQLAlchemy boolean expression usable in a ``.where()`` clause.
+        """
+        clause = Job.owner_user_id == user_id
+        if key_ids:
+            clause = or_(clause, Job.owner_key_id.in_(key_ids))
+        return clause
+
+    async def get_for_user(
+        self, job_id: str, user_id: str, key_ids: Optional[list[str]] = None
+    ) -> Optional[Job]:
+        """Return a job owned by *user_id*, or ``None`` if not found/owned.
+
+        Mirrors :meth:`get`'s not-found-vs-not-owned indistinguishability: a
+        job that exists but belongs to a different user returns ``None``,
+        identical to a nonexistent job — callers must not be able to probe
+        for the existence of other users' jobs.
+
+        Args:
+            job_id: Public job identifier.
+            user_id: Dashboard (Clerk-resolved) user identifier.
+            key_ids: API key IDs owned by *user_id* (see :meth:`_owner_clause`).
+
+        Returns:
+            The ``Job`` ORM object, or ``None`` if not found / not owned.
+        """
+        stmt = select(Job).where(
+            Job.job_id == job_id, self._owner_clause(user_id, key_ids)
+        )
+        result = await self._session.execute(stmt)
+        return result.scalar_one_or_none()
+
+    async def list_for_user(
+        self,
+        user_id: str,
+        key_ids: Optional[list[str]] = None,
+        status: Optional[str] = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> tuple[list[Job], int]:
+        """List jobs owned by *user_id*, across both dashboard and API-key jobs.
+
+        Args:
+            user_id: Dashboard (Clerk-resolved) user identifier.
+            key_ids: API key IDs owned by *user_id* (see :meth:`_owner_clause`).
+            status: Optional status filter.
+            limit: Maximum rows to return.
+            offset: Row offset for pagination.
+
+        Returns:
+            A tuple of ``(jobs, total_count)`` where ``total_count`` is the
+            unfiltered count matching the filters (before pagination).
+        """
+        owner_clause = self._owner_clause(user_id, key_ids)
+        base_query = select(Job).where(owner_clause)
+        count_query = select(func.count()).select_from(Job).where(owner_clause)
+
+        if status is not None:
+            base_query = base_query.where(Job.status == status)
+            count_query = count_query.where(Job.status == status)
+
+        count_result = await self._session.execute(count_query)
+        total = count_result.scalar_one()
+
+        base_query = (
+            base_query.order_by(Job.created_at.desc()).limit(limit).offset(offset)
+        )
+        jobs_result = await self._session.execute(base_query)
+        jobs = list(jobs_result.scalars().all())
+
+        return jobs, total
 
 
 # ---------------------------------------------------------------------------
