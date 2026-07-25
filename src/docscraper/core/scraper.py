@@ -99,51 +99,53 @@ class DocumentationScraper:
             return None
     
     async def scrape_documentation(self, start_url: str, max_pages: int = 1000) -> None:
-        """Scrape entire documentation website starting from a URL."""
+        """Scrape entire documentation website starting from a URL.
+
+        Concurrency note (2026-07, hardening pass):
+            The only concurrency/throttling bound in this method is the
+            manual ``batch_size = min(10, ...)`` below, fanned out via
+            ``asyncio.gather`` over per-page ``self.scrape_page(...)`` calls.
+            There is deliberately **no** memory-based throttling.
+
+            An earlier version constructed a ``crawl4ai`` ``RateLimiter`` +
+            ``CrawlerMonitor`` + ``MemoryAdaptiveDispatcher`` here (with a
+            three-level fallback for API drift) but never passed the
+            dispatcher into a crawl call, so it had zero effect -- pure dead
+            weight. It was removed rather than "properly wired" after
+            verifying, against the installed ``crawl4ai==0.8.5`` package,
+            that dispatcher-based throttling is fundamentally incompatible
+            with this class's per-page hook architecture:
+
+            - ``AsyncWebCrawler.arun()`` (used for each individual page
+              below) has no ``dispatcher`` parameter at all -- dispatchers
+              only plug into ``AsyncWebCrawler.arun_many()`` /
+              ``MemoryAdaptiveDispatcher.run_urls()``, which take a full
+              URL list and perform the fetching *themselves*, internally.
+            - Switching to ``arun_many()`` would mean crawl4ai does the
+              fetch step directly, bypassing ``self.scrape_page()`` per
+              URL. That per-page method is a public override point --
+              ``GUIScraper`` in ``gui/scraper_gui.py`` subclasses
+              ``DocumentationScraper`` and overrides ``scrape_page()`` to
+              stream per-page progress into the GUI log. Routing the fetch
+              through the dispatcher would silently stop calling that
+              override, breaking GUI progress reporting with no error.
+
+            If real memory-adaptive throttling is wanted here, it requires
+            either restructuring the crawl loop to hand ``arun_many()`` the
+            full frontier per round (dropping the override hook, or
+            re-implementing progress callbacks via ``CrawlerRunConfig``
+            hooks instead), or a manual memory check before each batch --
+            neither of which this hardening pass scopes in. Until then,
+            ``batch_size`` (capped at 10 concurrent pages) is the only
+            defense against unbounded memory growth from parallel crawls.
+        """
         # Parse domain
         parsed = urlparse(start_url)
         self.domain = parsed.netloc
-        
+
         logger.info(f"Starting documentation scrape for domain: {self.domain}")
         logger.info(f"Output directory: {self.output_dir}")
-        
-        # Initialize crawler with rate limiting
-        rate_limiter = RateLimiter(
-            base_delay=(1.0, 2.0),
-            max_delay=30.0,
-            max_retries=3
-        )
-        
-        # Try to create monitor with fallback
-        try:
-            monitor = CrawlerMonitor(
-                display_mode=DisplayMode.DETAILED
-            )
-            
-            _dispatcher = MemoryAdaptiveDispatcher(
-                rate_limiter=rate_limiter,
-                monitor=monitor,
-                max_session_permit=5,  # Concurrent crawls
-                memory_threshold_percent=80.0
-            )
-        except TypeError:
-            # Fallback: Create monitor without parameters or no monitor
-            try:
-                monitor = CrawlerMonitor()
-                _dispatcher = MemoryAdaptiveDispatcher(
-                    rate_limiter=rate_limiter,
-                    monitor=monitor,
-                    max_session_permit=5,
-                    memory_threshold_percent=80.0
-                )
-            except (TypeError, Exception):
-                # No monitor fallback
-                _dispatcher = MemoryAdaptiveDispatcher(
-                    rate_limiter=rate_limiter,
-                    max_session_permit=5,
-                    memory_threshold_percent=80.0
-                )
-        
+
         # URLs to process
         urls_to_crawl = {start_url}
         self.visited_urls = set()
