@@ -9,6 +9,7 @@ from ..db.models import APIKey
 from ..db.repositories import JobRepository
 from ..db.session import get_db_session
 from ..middleware.auth import require_auth
+from ..middleware.rate_limit import enforce_api_key_rate_limit
 from ..models.schemas import (
     APIResponse,
     JobStatus,
@@ -20,7 +21,14 @@ from ..security.url_guard import SSRFValidationError, validate_public_url
 
 # Router-wide auth: every route on this router requires a valid API key, so a
 # future endpoint added here can't accidentally ship unauthenticated.
-router = APIRouter(tags=["scrape"], dependencies=[Depends(require_auth)])
+# Fix 1: also router-wide tier rate limiting, keyed on the verified caller
+# (api/middleware/rate_limit.py) — scrape jobs are the costliest operation
+# on this API (real compute + OpenAI calls), so this is the router that
+# most needed enforcement to actually be wired up.
+router = APIRouter(
+    tags=["scrape"],
+    dependencies=[Depends(require_auth), Depends(enforce_api_key_rate_limit)],
+)
 
 
 @router.post("/scrape", response_model=APIResponse, status_code=202)

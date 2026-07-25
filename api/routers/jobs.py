@@ -9,6 +9,7 @@ from ..db.models import APIKey
 from ..db.repositories import JobRepository
 from ..db.session import get_db_session
 from ..middleware.auth import require_auth
+from ..middleware.rate_limit import enforce_api_key_rate_limit
 from ..models.schemas import (
     APIResponse,
     JobResultResponse,
@@ -20,8 +21,12 @@ from ..models.schemas import (
 # Router-wide auth: every route on this router requires a valid API key, so a
 # future endpoint added here can't accidentally ship unauthenticated. Owner
 # scoping (below) additionally prevents an authenticated caller from reading
-# another caller's jobs.
-router = APIRouter(tags=["jobs"], dependencies=[Depends(require_auth)])
+# another caller's jobs. Fix 1: also router-wide tier rate limiting
+# (api/middleware/rate_limit.py).
+router = APIRouter(
+    tags=["jobs"],
+    dependencies=[Depends(require_auth), Depends(enforce_api_key_rate_limit)],
+)
 
 
 @router.get("/jobs/{job_id}", response_model=APIResponse)

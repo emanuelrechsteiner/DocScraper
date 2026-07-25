@@ -9,12 +9,20 @@ from ..db.models import APIKey
 from ..db.repositories import APIKeyRepository, UserRepository
 from ..db.session import get_db_session
 from ..middleware.auth import require_auth
+from ..middleware.rate_limit import enforce_api_key_rate_limit
 from ..models.schemas import APIResponse, BillingTier, MetaResponse
 from ..services.usage import usage_service
 
 # Router-wide auth: every route on this router requires a valid API key, so a
-# future endpoint added here can't accidentally ship unauthenticated.
-router = APIRouter(prefix="/usage", tags=["usage"], dependencies=[Depends(require_auth)])
+# future endpoint added here can't accidentally ship unauthenticated. Fix 1:
+# also router-wide tier rate limiting (api/middleware/rate_limit.py) — this
+# endpoint is cheap, but it is still an authenticated route that should not
+# be exempt from the same limit as everything else.
+router = APIRouter(
+    prefix="/usage",
+    tags=["usage"],
+    dependencies=[Depends(require_auth), Depends(enforce_api_key_rate_limit)],
+)
 
 
 async def _resolve_effective_key_id(
