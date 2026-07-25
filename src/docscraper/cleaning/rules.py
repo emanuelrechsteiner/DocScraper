@@ -4,6 +4,13 @@ Cleaning Rules and Patterns for PostScraperCleaner
 This module defines the rule-based patterns used to identify and remove
 navigation, UI elements, boilerplate, and redundant content from scraped
 documentation markdown files.
+
+Regex input is untrusted, scraped third-party content. Every pattern below
+is compiled with ``re.MULTILINE`` but ``re.DOTALL`` is now OPT-IN per
+pattern (``CleaningPattern.dotall``, default ``False``) rather than a
+global flag -- see the dataclass docstring for the ReDoS rationale. Only
+``cookie_banner`` needs real cross-line matching, and it achieves that via
+explicit length-bounded ``[\\s\\S]{0,N}?`` groups instead of the flag.
 """
 
 import copy
@@ -31,12 +38,28 @@ class CleaningPattern:
     category: PatternCategory
     description: str
     enabled: bool = True
+    # Per-pattern opt-in for re.DOTALL. Defaults to OFF: compiling every
+    # pattern with DOTALL unconditionally let '.' match '\n', which turns
+    # line-oriented patterns like the old toc_nav
+    # (`(?:[-*+]\s+.*\n)+`) into a nested-quantifier ReDoS trap -- the
+    # outer '+' repeats a group whose own '.*' can also consume the '\n'
+    # the outer loop iterates on, so a non-matching adversarial input (a
+    # long list-like block with no closing structure) causes exponential
+    # backtracking. Untrusted, scraped content reaches these patterns
+    # directly. Only enable dotall=True for a pattern that has been
+    # audited to need real cross-line matching AND does not have that
+    # nested-quantifier shape (see rules.py module docstring / commit
+    # message for the per-pattern audit).
+    dotall: bool = False
     compiled_pattern: Pattern = field(init=False, repr=False)
 
     def __post_init__(self):
         """Compile the regex pattern after initialization"""
         try:
-            self.compiled_pattern = re.compile(self.pattern, re.MULTILINE | re.DOTALL)
+            flags = re.MULTILINE
+            if self.dotall:
+                flags |= re.DOTALL
+            self.compiled_pattern = re.compile(self.pattern, flags)
         except re.error as e:
             raise ValueError(f"Invalid regex pattern '{self.name}': {e}")
 
@@ -90,7 +113,11 @@ CLEANING_PATTERNS: List[CleaningPattern] = [
 
     CleaningPattern(
         name="toc_nav",
-        pattern=r'(?:^|\n)(?:##?\s*)?(?:Contents?|TOC)(?:\s*\n)+(?:[-*+]\s+.*\n)+',
+        # '.*' bounded to '[^\n]*' -- each list-item line is matched on its
+        # own line only. With DOTALL this used to let '.' cross into
+        # subsequent lines, creating a nested-quantifier ReDoS shape (see
+        # CleaningPattern.dotall docstring).
+        pattern=r'(?:^|\n)(?:##?\s*)?(?:Contents?|TOC)(?:\s*\n)+(?:[-*+]\s+[^\n]*\n)+',
         replacement="\n",
         confidence=0.80,
         category=PatternCategory.NAVIGATION,
@@ -127,7 +154,7 @@ CLEANING_PATTERNS: List[CleaningPattern] = [
 
     CleaningPattern(
         name="search_widget",
-        pattern=r'(?:^|\n)(?:Search|🔍)\s*(?:documentation|site|docs)?\s*\[.*?\]\(.*?\)(?:\n|$)',
+        pattern=r'(?:^|\n)(?:Search|🔍)\s*(?:documentation|site|docs)?\s*\[[^\n]*?\]\([^\n]*?\)(?:\n|$)',
         replacement="\n",
         confidence=0.85,
         category=PatternCategory.UI,
@@ -136,7 +163,10 @@ CLEANING_PATTERNS: List[CleaningPattern] = [
 
     CleaningPattern(
         name="language_selector",
-        pattern=r'(?:^|\n)(?:Language|🌐):\s*\[.*?\]\(.*?\)(?:\s*\|.*?\(.*?\))*(?:\n|$)',
+        # The trailing '(?:\s*\|.*?\(.*?\))*' repeats a group containing two
+        # unbounded '.*?' -- under DOTALL this is the same nested-quantifier
+        # shape as the old toc_nav. Bounded to '[^\n]*?' throughout.
+        pattern=r'(?:^|\n)(?:Language|🌐):\s*\[[^\n]*?\]\([^\n]*?\)(?:\s*\|[^\n]*?\([^\n]*?\))*(?:\n|$)',
         replacement="\n",
         confidence=0.88,
         category=PatternCategory.UI,
@@ -155,7 +185,7 @@ CLEANING_PATTERNS: List[CleaningPattern] = [
     # BOILERPLATE PATTERNS
     CleaningPattern(
         name="boilerplate_cta",
-        pattern=r'(?:^|\n)(?:##?\s*)?(?:Get Started|Try (?:it )?Now|Sign Up|Subscribe|Join|Contact Us)(?:\s*\n)+(?:[^\n]+\n)*?\[.+?\]\(.+?\)',
+        pattern=r'(?:^|\n)(?:##?\s*)?(?:Get Started|Try (?:it )?Now|Sign Up|Subscribe|Join|Contact Us)(?:\s*\n)+(?:[^\n]+\n)*?\[[^\n]+?\]\([^\n]+?\)',
         replacement="\n",
         confidence=0.75,
         category=PatternCategory.BOILERPLATE,
@@ -173,7 +203,14 @@ CLEANING_PATTERNS: List[CleaningPattern] = [
 
     CleaningPattern(
         name="cookie_banner",
-        pattern=r'(?:^|\n)(?:This (?:site|website) uses cookies|Cookie (?:Policy|Notice)|We use cookies)[\s\S]{0,200}?\[.*?(?:Accept|Agree).*?\]',
+        # The only pattern in this file that legitimately needs cross-line
+        # matching (a cookie banner's "Accept" button rarely sits on the
+        # same line as the "uses cookies" text). Achieved via explicit,
+        # LENGTH-BOUNDED '[\s\S]{0,100}?' groups rather than unbounded
+        # '.*?' + DOTALL -- '[\s\S]' matches newlines regardless of the
+        # DOTALL flag, so no flag is needed, and the {0,100} cap bounds
+        # worst-case backtracking. dotall intentionally left False.
+        pattern=r'(?:^|\n)(?:This (?:site|website) uses cookies|Cookie (?:Policy|Notice)|We use cookies)[\s\S]{0,200}?\[[\s\S]{0,100}?(?:Accept|Agree)[\s\S]{0,100}?\]',
         replacement="\n",
         confidence=0.93,
         category=PatternCategory.BOILERPLATE,
@@ -183,7 +220,10 @@ CLEANING_PATTERNS: List[CleaningPattern] = [
     # REDUNDANT CONTENT
     CleaningPattern(
         name="related_links",
-        pattern=r'(?:^|\n)(?:##?\s*)?(?:Related|See Also|Further Reading|More Information)(?:\s*\n)+(?:[-*+]\s+\[.+?\]\(.+?\)\s*\n)+',
+        # '(?:[-*+]\s+\[.+?\]\(.+?\)\s*\n)+' -- outer '+' repeating a group
+        # with two unbounded '.+?' was the nested-quantifier ReDoS shape
+        # under DOTALL. Bounded to '[^\n]+?' (link text/url are single-line).
+        pattern=r'(?:^|\n)(?:##?\s*)?(?:Related|See Also|Further Reading|More Information)(?:\s*\n)+(?:[-*+]\s+\[[^\n]+?\]\([^\n]+?\)\s*\n)+',
         replacement="\n",
         confidence=0.70,
         category=PatternCategory.REDUNDANT,
@@ -192,7 +232,9 @@ CLEANING_PATTERNS: List[CleaningPattern] = [
 
     CleaningPattern(
         name="social_share",
-        pattern=r'(?:^|\n)(?:Share(?:\s+this)?|Follow us):\s*(?:\[.*?\]\(.*?\)\s*)+(?:\n|$)',
+        # '(?:\[.*?\]\(.*?\)\s*)+' -- same nested-quantifier shape as
+        # related_links/footer_help_section under DOTALL. Bounded.
+        pattern=r'(?:^|\n)(?:Share(?:\s+this)?|Follow us):\s*(?:\[[^\n]*?\]\([^\n]*?\)\s*)+(?:\n|$)',
         replacement="\n",
         confidence=0.87,
         category=PatternCategory.REDUNDANT,
@@ -250,7 +292,7 @@ CLEANING_PATTERNS: List[CleaningPattern] = [
 
     CleaningPattern(
         name="prev_next_navigation",
-        pattern=r'(?:^|\n)\[(?:Previous|Next|←|→).*?\]\([^\)]+\)\[(?:Previous|Next|←|→).*?\]\([^\)]+\)',
+        pattern=r'(?:^|\n)\[(?:Previous|Next|←|→)[^\n]*?\]\([^\)]+\)\[(?:Previous|Next|←|→)[^\n]*?\]\([^\)]+\)',
         replacement="\n",
         confidence=0.88,
         category=PatternCategory.NAVIGATION,
@@ -278,7 +320,9 @@ CLEANING_PATTERNS: List[CleaningPattern] = [
 
     CleaningPattern(
         name="footer_help_section",
-        pattern=r'Help and security\s*\n(?:\[.+?\]\(.+?\)\s*)+',
+        # '(?:\[.+?\]\(.+?\)\s*)+' -- nested-quantifier ReDoS shape under
+        # DOTALL (outer '+' repeating a group with two unbounded '.+?').
+        pattern=r'Help and security\s*\n(?:\[[^\n]+?\]\([^\n]+?\)\s*)+',
         replacement="\n",
         confidence=0.87,
         category=PatternCategory.UI,
@@ -287,7 +331,8 @@ CLEANING_PATTERNS: List[CleaningPattern] = [
 
     CleaningPattern(
         name="footer_learn_section",
-        pattern=r'Learn\s*\n(?:\[.+?\]\(.+?\)\s*)+',
+        # Same nested-quantifier shape as footer_help_section, bounded.
+        pattern=r'Learn\s*\n(?:\[[^\n]+?\]\([^\n]+?\)\s*)+',
         replacement="\n",
         confidence=0.87,
         category=PatternCategory.UI,

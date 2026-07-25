@@ -8,9 +8,15 @@ fix/api-auth-ssrf-hardening (src/docscraper/cleaning/ only).
                        _CodeSpanProtector, mirroring the placeholder
                        approach already used by the older
                        core/processor.py::DocumentCleaner.
+  Fix B (HIGH)     -- CleaningPattern.dotall is now a per-pattern opt-in
+                       (default False) instead of a blanket
+                       re.MULTILINE | re.DOTALL on every pattern. Several
+                       line-oriented patterns had their '.'/'.+?'/'.*?'
+                       wildcards bounded to '[^\\n]' so they cannot cross
+                       line boundaries under DOTALL-style matching.
 
-Fix B (ReDoS/DOTALL audit) and Fix C (fail-loud LLM JSON parsing) tests
-are added to this same file in follow-up commits.
+Fix C (fail-loud LLM JSON parsing) tests are added to this same file in
+a follow-up commit.
 
 Every test in this file is scoped to src/docscraper/cleaning/ -- no
 imports from api/, dashboard/, or src/docscraper/core/.
@@ -18,12 +24,16 @@ imports from api/, dashboard/, or src/docscraper/core/.
 
 from __future__ import annotations
 
+import time
+
 from docscraper.cleaning.cleaner import (
     CleaningConfig,
     RuleBasedCleaner,
     _CodeSpanProtector,
 )
 from docscraper.cleaning.rules import (
+    CleaningPattern,
+    PatternCategory,
     PatternRegistry,
 )
 
@@ -233,3 +243,117 @@ class TestPatternsDoMatchUnprotectedCodeContent:
         _, count = pattern.apply(raw_code_content)
 
         assert count == 1
+
+
+# ---------------------------------------------------------------------------
+# FIX B -- ReDoS hardening / DOTALL audit
+# ---------------------------------------------------------------------------
+
+
+class TestDotallIsPerPatternOptIn:
+    def test_dotall_defaults_to_false(self) -> None:
+        pattern = CleaningPattern(
+            name="test_default",
+            pattern=r"foo.*bar",
+            replacement="",
+            confidence=0.9,
+            category=PatternCategory.REDUNDANT,
+            description="test",
+        )
+        assert pattern.dotall is False
+        # '.' must NOT cross a newline with the default flags.
+        result, count = pattern.apply("foo\nbar")
+        assert count == 0
+        assert result == "foo\nbar"
+
+    def test_dotall_true_is_still_available_when_explicitly_requested(self) -> None:
+        pattern = CleaningPattern(
+            name="test_explicit_dotall",
+            pattern=r"foo.*bar",
+            replacement="X",
+            confidence=0.9,
+            category=PatternCategory.REDUNDANT,
+            description="test",
+            dotall=True,
+        )
+        result, count = pattern.apply("foo\nbar")
+        assert count == 1
+        assert result == "X"
+
+    def test_no_active_pattern_needs_dotall_after_the_audit(self) -> None:
+        """All 26 shipped patterns were audited (see rules.py comments);
+        only cookie_banner needed cross-line matching and it now achieves
+        that via explicit length-bounded [\\s\\S]{0,N}? groups instead of
+        the flag. So the shipped registry should not require dotall=True
+        anywhere."""
+        registry = PatternRegistry()
+        dotall_patterns = [p.name for p in registry.patterns if p.dotall]
+        assert dotall_patterns == []
+
+
+class TestTocNavCorrectnessRegression:
+    """Fix B is not just a performance fix -- the blanket DOTALL flag was
+    also a CORRECTNESS bug: '.' crossing newlines let toc_nav's greedy
+    '.*' swallow content far past the intended list, including unrelated
+    subsequent sections. This test fails on the pre-fix pattern (verified
+    manually against the original `.*` + DOTALL regex, which consumes the
+    entire remainder of the document) and passes after bounding '.' to
+    '[^\\n]'."""
+
+    def test_toc_nav_does_not_swallow_content_after_a_blank_line(self) -> None:
+        doc = (
+            "Contents\n"
+            "- Item A\n"
+            "- Item B\n"
+            "\n"
+            "## Real Section\n"
+            "\n"
+            "This paragraph must survive cleaning.\n"
+        )
+
+        cleaner = _make_cleaner()
+        cleaned, metadata = cleaner.clean(doc)
+
+        assert "toc_nav" in metadata["removed_sections"]
+        assert "## Real Section" in cleaned
+        assert "This paragraph must survive cleaning." in cleaned
+
+    def test_toc_nav_still_removes_a_legitimate_table_of_contents(self) -> None:
+        registry = PatternRegistry()
+        pattern = registry.get_pattern("toc_nav")
+        doc = "Contents\n- Item A\n- Item B\n- Item C\n"
+
+        result, count = pattern.apply(doc)
+
+        assert count == 1
+        assert "Item A" not in result
+
+
+class TestRedosAdversarialInputTerminatesQuickly:
+    """Timing-based regression guard: a large, adversarially-shaped
+    multi-pattern document (thousands of unterminated list-like lines
+    across toc_nav/related_links/social_share triggers -- the exact shape
+    that carried nested-quantifier risk under the old blanket-DOTALL
+    compilation) must still clean in well under a second. The threshold
+    (5s) is deliberately generous to avoid CI flakiness while remaining
+    far below what would indicate pathological (quadratic/exponential)
+    backtracking."""
+
+    def test_large_adversarial_toc_and_related_block_terminates_within_threshold(
+        self,
+    ) -> None:
+        toc_block = "Contents\n" + ("- " + ("x" * 40) + "\n") * 3000
+        related_block = "Related\n" + ("- [" + ("y" * 40) + "](url)\n") * 3000
+        share_block = "Share this: " + ("[icon](url) " * 500) + "\n"
+        adversarial_doc = toc_block + related_block + share_block
+
+        cleaner = _make_cleaner()
+
+        start = time.time()
+        cleaner.clean(adversarial_doc)
+        elapsed = time.time() - start
+
+        assert elapsed < 5.0, (
+            f"cleaning the adversarial document took {elapsed:.2f}s, "
+            "which suggests pathological regex backtracking has regressed"
+        )
