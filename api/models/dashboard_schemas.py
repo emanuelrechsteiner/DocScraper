@@ -148,16 +148,32 @@ class DashboardSubscriptionResponse(BaseModel):
     """Current subscription status (matches the ``Subscription`` interface).
 
     ``status``, ``current_period_end``, and ``cancel_at_period_end`` are now
-    persisted from real Stripe ``customer.subscription.updated``/``.deleted``
-    webhook events (``api/services/billing.py::_handle_subscription_updated_db``)
-    rather than being derived/faked. For a user who has never had a Stripe
-    subscription event (e.g. still on the free tier, never checked out),
-    ``current_period_end``/``cancel_at_period_end`` are honestly ``None``/
-    ``False`` — there is genuinely nothing to report — and ``status`` falls
-    back to a coarse "active"/"inactive" derived from tier. See the
-    accompanying fix report, "OFFENE RISIKEN", for the residual gap around
-    ``customer.subscription.created`` (unhandled — status stays coarse
-    between checkout and the first ``.updated`` event).
+    persisted from real Stripe ``customer.subscription.created``/``.updated``/
+    ``.deleted`` webhook events
+    (``api/services/billing.py::_handle_subscription_updated_db``/
+    ``_handle_subscription_deleted_db``) rather than being derived/faked.
+
+    Doc-drift note (2026-07): this docstring previously flagged
+    ``customer.subscription.created`` as an unhandled residual gap — status
+    would stay at its coarse fallback between checkout and the first
+    ``.updated`` event. That gap is closed as of commit c77cd50:
+    ``.created`` (the event Stripe fires once, when a subscription first
+    comes into existence via Checkout) now routes through
+    ``_handle_subscription_updated_db`` — the identical handler ``.updated``
+    uses, since both deliver the same ``Subscription`` payload shape — and
+    this is the handler actually reached by the live webhook route (``POST
+    /api/v1/billing/webhooks`` -> ``handle_webhook_event_with_repo``, see
+    ``api/routers/billing.py``). The gap survives only in
+    ``BillingService.handle_webhook_event`` (no ``_with_repo`` suffix), an
+    older in-memory-only method that still does not route ``.created`` at
+    all — but that method is not wired to any router today, so it does not
+    affect what a real Stripe webhook call does.
+
+    For a user who has never had ANY Stripe subscription event (e.g. still
+    on the free tier, never checked out), ``current_period_end``/
+    ``cancel_at_period_end`` are honestly ``None``/``False`` — there is
+    genuinely nothing to report — and ``status`` falls back to a coarse
+    "active"/"inactive" derived from tier.
     """
 
     tier: str

@@ -81,6 +81,17 @@ async def get_dashboard_subscription(
     # (api/services/billing.py::_handle_subscription_updated_db). Fall back
     # to the coarse tier-derived active/inactive only for a user who has
     # never had a Stripe subscription event (e.g. still on the free tier).
+    #
+    # Doc-drift note (2026-07): "never had a Stripe subscription event" is
+    # now accurate for genuinely event-less (never-checked-out) users only.
+    # Before commit c77cd50, `customer.subscription.created` — the event
+    # Stripe fires first, on checkout — was unhandled, so a freshly paying
+    # customer's very first event left `user.subscription_status` unset and
+    # this fallback fired for them too, despite an active subscription.
+    # `.created` now persists through the same `_handle_subscription_updated_db`
+    # handler as `.updated` (see DashboardSubscriptionResponse's docstring in
+    # api/models/dashboard_schemas.py for the full history), so that
+    # misclassification no longer happens.
     status_value = user.subscription_status or (
         "active" if sub_status["is_active"] else "inactive"
     )
