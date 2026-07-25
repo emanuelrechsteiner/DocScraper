@@ -1,5 +1,10 @@
-import { IconDashboard, IconKey, IconSettings } from "@tabler/icons-react";
-import { BarChart3, Briefcase } from "lucide-react";
+import {
+  IconBriefcase,
+  IconChartBar,
+  IconDashboard,
+  IconKey,
+  IconSettings,
+} from "@tabler/icons-react";
 import { Link } from "react-router";
 import { NavMain } from "./nav-main";
 import { NavSecondary } from "./nav-secondary";
@@ -28,12 +33,12 @@ const data = {
     {
       title: "Jobs",
       url: "/dashboard/jobs",
-      icon: Briefcase,
+      icon: IconBriefcase,
     },
     {
       title: "Usage",
       url: "/dashboard/usage",
-      icon: BarChart3,
+      icon: IconChartBar,
     },
   ],
   navSecondary: [
