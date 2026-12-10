@@ -6,20 +6,54 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from slowapi.errors import RateLimitExceeded
 
 from .config import settings
+from .middleware.body_limit import BodySizeLimitMiddleware
 from .middleware.logging_config import setup_logging
-from .middleware.rate_limit import limiter, rate_limit_exceeded_handler
 from .middleware.request_id import RequestIDMiddleware
 from .middleware.usage import UsageTrackingMiddleware
 
 logger = logging.getLogger(__name__)
 
 
+async def _verify_redis_reachable_or_fail() -> None:
+    """Fail loud at startup if the Redis rate-limit/usage backend is down.
+
+    Fix 3 (fail-loud.md): rather than silently letting every request run
+    with rate limiting effectively disabled whenever Redis is unreachable,
+    the application refuses to start serving traffic at all. This mirrors
+    ADR-005 ("Redis required, already needed for ARQ") and is checked once
+    at boot — not per request. An already-running instance instead degrades
+    explicitly and loudly *per request* (see
+    ``UsageService._mark_degraded`` in api/services/usage.py) rather than
+    crashing mid-traffic on a transient blip: a hard crash after successful
+    boot would itself be a worse availability outcome than continuing to
+    serve already-paying customers with a logged, observable degradation.
+
+    Raises:
+        RuntimeError: If Redis cannot be reached within a short timeout.
+    """
+    import redis.asyncio as aioredis
+
+    client = aioredis.from_url(
+        settings.redis_url, socket_connect_timeout=2, socket_timeout=2
+    )
+    try:
+        await client.ping()
+    except Exception as exc:
+        raise RuntimeError(
+            "Startup aborted: the Redis rate-limiting/usage backend "
+            f"({settings.redis_url}) is unreachable ({exc}). Parsify "
+            "requires Redis at boot (ADR-005) and refuses to silently start "
+            "serving traffic with tier rate limiting disabled."
+        ) from exc
+    finally:
+        await client.aclose()
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
-    """Manage application lifecycle: initialise and dispose the DB engine.
+    """Manage application lifecycle: verify Redis, init/dispose the DB engine.
 
     Args:
         app: The FastAPI application instance.
@@ -28,6 +62,8 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         Control to the application while it is running.
     """
     from .db.engine import create_async_engine_from_settings, dispose_engine
+
+    await _verify_redis_reachable_or_fail()
 
     create_async_engine_from_settings()
     logger.info("Database engine initialized")
@@ -77,10 +113,16 @@ def create_app() -> FastAPI:
     # Usage tracking — records every request
     app.add_middleware(UsageTrackingMiddleware)
 
-    # Rate limiting
-    app.state.limiter = limiter
-    # slowapi's handler signature is narrower than Starlette's typed contract.
-    app.add_exception_handler(RateLimitExceeded, rate_limit_exceeded_handler)  # type: ignore[arg-type]
+    # Body size limit (Fix 4) — added last so it executes FIRST, rejecting
+    # oversized requests before request ID / CORS / usage-tracking do any
+    # work at all, and well before auth DB lookups or Pydantic validation.
+    app.add_middleware(BodySizeLimitMiddleware)
+
+    # Rate limiting is enforced per-router via
+    # api.middleware.rate_limit.enforce_api_key_rate_limit /
+    # enforce_dashboard_rate_limit (see api/routers/{scrape,process,jobs,
+    # usage}.py and api/routers/dashboard/__init__.py) — tier-aware and keyed
+    # on the verified user identity, not a single global slowapi limiter.
 
     # --- Routers ---
 

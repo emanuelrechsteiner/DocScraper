@@ -19,10 +19,24 @@ class Settings(BaseSettings):
     # Authentication
     api_key_prefix: str = "pk_"
 
-    # Rate limiting (default per-key)
-    rate_limit_free: str = "100/hour"
-    rate_limit_pro: str = "1000/hour"
-    rate_limit_enterprise: str = "10000/hour"
+    # Rate limiting — actual per-tier request/hour ceilings live in
+    # api.services.usage.TIER_LIMITS (the single source of truth consumed by
+    # UsageService.check_rate_limit). The string settings that used to live
+    # here (rate_limit_free/pro/enterprise) were dead configuration: they fed
+    # a slowapi ``default_limits=[...]`` list that was never actually wired
+    # to any middleware or route decorator, so nothing ever read them for
+    # enforcement (see api/middleware/rate_limit.py history / Fix 1 report).
+    # Removed rather than left in place to avoid misleading future readers
+    # into thinking this is the tier-limit configuration surface.
+
+    # Request body size limits (Fix 4 — #hardening). Enforced by
+    # api.middleware.body_limit.BodySizeLimitMiddleware before expensive
+    # JSON parsing / auth DB lookups run. scrape/process/job payloads are
+    # small JSON documents, so the general default is deliberately tight;
+    # the Stripe webhook path gets its own, larger override (Stripe payloads
+    # for events with many line items can exceed the general default).
+    max_request_body_bytes: int = 1_048_576  # 1 MiB
+    max_webhook_body_bytes: int = 5_242_880  # 5 MiB
 
     # Stripe billing
     stripe_secret_key: str = ""
@@ -62,6 +76,13 @@ class Settings(BaseSettings):
     # Job defaults
     max_concurrent_jobs: int = 5
     job_result_ttl: int = 86400  # 24 hours in seconds
+
+    # Process job input sandbox (path-traversal guard). `ProcessRequest.input_dir`
+    # is resolved and must stay within this directory — matches the default
+    # output directory used by ScraperService, so "process" naturally consumes
+    # what a prior "scrape" job produced. Override in production via
+    # PARSIFY_PROCESS_INPUT_BASE_DIR.
+    process_input_base_dir: str = "scrape_output"
 
     model_config = {"env_file": ".env", "env_prefix": "PARSIFY_", "extra": "ignore"}
 

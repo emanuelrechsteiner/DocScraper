@@ -6,112 +6,50 @@ Crawls documentation websites and converts pages to markdown files.
 from __future__ import annotations
 
 import asyncio
-import re
 import json
 from datetime import datetime
-from urllib.parse import urljoin, urlparse
+from urllib.parse import urlparse
 import logging
 from pathlib import Path
 
 from crawl4ai import AsyncWebCrawler, CrawlerRunConfig, CacheMode
 from bs4 import BeautifulSoup
 
+from ..utils.scraper_helpers import (
+    clean_filename,
+    extract_internal_links,
+    is_valid_doc_url,
+    save_content,
+)
+
 logger = logging.getLogger(__name__)
 
 
 class SimpleDocumentationScraper:
     """Scrapes documentation websites and saves content as markdown files."""
-    
+
     def __init__(self, output_dir: str = "scraped_docs"):
         self.output_dir = Path(output_dir)
-        self.output_dir.mkdir(exist_ok=True)
+        self.output_dir.mkdir(parents=True, exist_ok=True)
         self.visited_urls: set[str] = set()
         self.failed_urls: set[str] = set()
         self.domain: str | None = None
-        
+
     def _is_valid_doc_url(self, url: str) -> bool:
         """Check if URL is a valid documentation page."""
-        if not url or not self.domain:
-            return False
-            
-        parsed = urlparse(url)
-        
-        # Must be same domain
-        if parsed.netloc != self.domain:
-            return False
-            
-        # Skip non-documentation URLs
-        skip_patterns = [
-            r'/api/', r'/login', r'/signup', r'/auth/', 
-            r'\.pdf$', r'\.zip$', r'\.tar\.gz$',
-            r'#', r'mailto:', r'javascript:', 
-            r'/download/', r'/releases/download/'
-        ]
-        
-        for pattern in skip_patterns:
-            if re.search(pattern, url.lower()):
-                return False
-                
-        return True
-    
+        return is_valid_doc_url(url, self.domain)
+
     def _clean_filename(self, url: str) -> str:
         """Convert URL to a safe filename."""
-        parsed = urlparse(url)
-        path = parsed.path.strip('/')
-        
-        if not path:
-            path = "index"
-            
-        # Replace special characters
-        filename = re.sub(r'[^\w\-_\.]', '_', path)
-        filename = re.sub(r'_+', '_', filename)
-        
-        if not filename.endswith('.md'):
-            filename += '.md'
-            
-        return filename
-    
+        return clean_filename(url)
+
     def _extract_internal_links(self, html: str, base_url: str) -> list[str]:
         """Extract all internal documentation links from HTML."""
-        soup = BeautifulSoup(html, 'html.parser')
-        links = set()
-        
-        for tag in soup.find_all(['a', 'link']):
-            href = tag.get('href')
-            if href:
-                absolute_url = urljoin(base_url, href)
-                if self._is_valid_doc_url(absolute_url):
-                    # Remove fragments and normalize
-                    parsed = urlparse(absolute_url)
-                    clean_url = f"{parsed.scheme}://{parsed.netloc}{parsed.path}"
-                    if parsed.query:
-                        clean_url += f"?{parsed.query}"
-                    links.add(clean_url)
-                    
-        return list(links)
-    
+        return extract_internal_links(html, base_url, self.domain)
+
     def _save_content(self, url: str, content: str, metadata: dict) -> str:
         """Save content to markdown file."""
-        filename = self._clean_filename(url)
-        filepath = self.output_dir / filename
-        
-        # Create subdirectories if needed
-        filepath.parent.mkdir(parents=True, exist_ok=True)
-        
-        # Add metadata header
-        markdown_content = f"""---
-url: {url}
-scraped_at: {metadata.get('scraped_at', datetime.now().isoformat())}
-title: {metadata.get('title', 'Untitled')}
----
-
-{content}
-"""
-        
-        with open(filepath, 'w', encoding='utf-8') as f:
-            f.write(markdown_content)
-            
-        return str(filepath)
+        return save_content(self.output_dir, url, content, metadata)
     
     async def scrape_page(self, crawler, url: str) -> dict | None:
         """Scrape a single page and extract links."""

@@ -9,6 +9,7 @@ import {
   CardTitle,
 } from "~/components/ui/card";
 import { Skeleton } from "~/components/ui/skeleton";
+import { ErrorState } from "~/components/dashboard/error-state";
 import { useDailyUsage, useUsageSummary } from "~/hooks/use-parsify";
 import { Area, AreaChart, CartesianGrid, XAxis, YAxis } from "recharts";
 import {
@@ -30,7 +31,7 @@ const chartConfig = {
 } satisfies ChartConfig;
 
 function RateLimitCard() {
-  const { data, isLoading } = useUsageSummary();
+  const { data, isLoading, error, isFetching, refetch } = useUsageSummary();
 
   if (isLoading) {
     return (
@@ -40,6 +41,24 @@ function RateLimitCard() {
         </CardHeader>
         <CardContent>
           <Skeleton className="h-4 w-full" />
+        </CardContent>
+      </Card>
+    );
+  }
+
+  if (error) {
+    return (
+      <Card>
+        <CardHeader>
+          <CardTitle className="text-sm font-medium">Rate Limit Status</CardTitle>
+          <CardDescription>Current hour usage</CardDescription>
+        </CardHeader>
+        <CardContent>
+          <ErrorState
+            message="Failed to load your rate limit."
+            onRetry={() => refetch()}
+            isRetrying={isFetching}
+          />
         </CardContent>
       </Card>
     );
@@ -79,7 +98,7 @@ function RateLimitCard() {
 }
 
 function UsageChart() {
-  const { data, isLoading } = useDailyUsage(30);
+  const { data, isLoading, error, isFetching, refetch } = useDailyUsage(30);
 
   if (isLoading) {
     return (
@@ -89,6 +108,24 @@ function UsageChart() {
         </CardHeader>
         <CardContent>
           <Skeleton className="h-[250px] w-full" />
+        </CardContent>
+      </Card>
+    );
+  }
+
+  if (error) {
+    return (
+      <Card>
+        <CardHeader>
+          <CardTitle>Daily Usage</CardTitle>
+          <CardDescription>API requests and pages scraped (last 30 days)</CardDescription>
+        </CardHeader>
+        <CardContent>
+          <ErrorState
+            message="Failed to load your usage history."
+            onRetry={() => refetch()}
+            isRetrying={isFetching}
+          />
         </CardContent>
       </Card>
     );
@@ -176,7 +213,7 @@ function UsageChart() {
 }
 
 export default function UsagePage() {
-  const { data: summary } = useUsageSummary();
+  const { data: summary, error: summaryError } = useUsageSummary();
 
   return (
     <div className="flex flex-1 flex-col">
@@ -203,9 +240,11 @@ export default function UsagePage() {
                 </CardHeader>
                 <CardContent>
                   <p className="text-3xl font-bold tabular-nums">
-                    {summary?.total_requests ?? 0}
+                    {summaryError ? "—" : summary?.total_requests ?? 0}
                   </p>
-                  <p className="text-xs text-muted-foreground mt-1">All time</p>
+                  <p className="text-xs text-muted-foreground mt-1">
+                    {summaryError ? "Unavailable" : "All time"}
+                  </p>
                 </CardContent>
               </Card>
               <Card>
@@ -216,9 +255,11 @@ export default function UsagePage() {
                 </CardHeader>
                 <CardContent>
                   <p className="text-3xl font-bold tabular-nums">
-                    {summary?.total_pages ?? 0}
+                    {summaryError ? "—" : summary?.total_pages ?? 0}
                   </p>
-                  <p className="text-xs text-muted-foreground mt-1">All time</p>
+                  <p className="text-xs text-muted-foreground mt-1">
+                    {summaryError ? "Unavailable" : "All time"}
+                  </p>
                 </CardContent>
               </Card>
             </div>

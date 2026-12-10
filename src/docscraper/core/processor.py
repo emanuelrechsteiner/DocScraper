@@ -17,11 +17,41 @@ from collections import defaultdict
 import yaml
 import hashlib
 
+import openai
 from openai import AsyncOpenAI
-from tenacity import retry, stop_after_attempt, wait_exponential
+from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_exponential
 import networkx as nx
 
 logger = logging.getLogger(__name__)
+
+# Transient failures worth retrying: timeouts, connection issues, rate
+# limits, and 5xx server errors can all resolve on a later attempt.
+_RETRYABLE_OPENAI_ERRORS = (
+    openai.APITimeoutError,
+    openai.APIConnectionError,
+    openai.RateLimitError,
+    openai.InternalServerError,
+)
+
+# Non-transient failures that will not resolve by retrying: an invalid API
+# key, missing permissions, or a malformed request fail identically on
+# every attempt.
+_NON_RETRYABLE_OPENAI_ERRORS = (
+    openai.AuthenticationError,
+    openai.PermissionDeniedError,
+    openai.BadRequestError,
+)
+
+
+class ClassificationAbortedError(RuntimeError):
+    """Raised when OpenAI classification failures exceed the abort threshold.
+
+    Without this, a persistently failing API (e.g. an invalid or expired
+    ``OPENAI_API_KEY``) degrades every single document in a run to the
+    rule-based fallback silently -- visible only as scattered ``WARNING``
+    log lines with no aggregate signal that the entire run never used the
+    LLM at all.
+    """
 
 
 @dataclass
@@ -182,6 +212,15 @@ class DocumentStructurer:
     """Structures documents into hierarchical chunks optimized for embeddings."""
     
     def __init__(self, chunk_size: int = 1000, chunk_overlap: int = 200):
+        if chunk_overlap >= chunk_size:
+            raise ValueError(
+                f"chunk_overlap ({chunk_overlap}) must be less than "
+                f"chunk_size ({chunk_size}) -- an overlap that is equal to "
+                "or larger than the chunk size leaves current_size >= "
+                "chunk_size immediately after the overlap reset, producing "
+                "a new near-identical chunk for almost every remaining "
+                "word (quadratic chunk-count explosion)."
+            )
         self.chunk_size = chunk_size
         self.chunk_overlap = chunk_overlap
         self.section_patterns = {
@@ -352,12 +391,22 @@ class DocumentStructurer:
 class DocumentSorter:
     """Sorts documents using LLM-based classification and clustering."""
     
+    #: Number of OpenAI classification attempts to observe before the
+    #: failure-rate abort check activates. Kept small so a broken API key
+    #: is caught early in a large run instead of after thousands of silent
+    #: rule-based fallbacks.
+    _CLASSIFICATION_ERROR_CHECK_WINDOW = 20
+
+    #: Fraction of attempts (within the check window) that must fail before
+    #: the run aborts loudly instead of continuing to degrade silently.
+    _CLASSIFICATION_ERROR_THRESHOLD = 1.0
+
     def __init__(self, api_key: str | None = None):
         self.api_key = api_key
         self.client = None
         if api_key:
             self.client = AsyncOpenAI(api_key=api_key)
-        
+
         self.categories = {
             'getting_started': ['introduction', 'quickstart', 'setup', 'installation'],
             'concepts': ['overview', 'concepts', 'architecture', 'principles'],
@@ -367,13 +416,62 @@ class DocumentSorter:
             'advanced': ['advanced', 'optimization', 'performance', 'scaling'],
             'troubleshooting': ['troubleshooting', 'errors', 'debugging', 'issues']
         }
-    
-    @retry(stop=stop_after_attempt(3), wait=wait_exponential(multiplier=1, min=4, max=10))
+
+        # Run-scoped API failure tracking, used by `_register_api_failure`
+        # to abort loudly instead of silently degrading every document.
+        self._api_attempts = 0
+        self._api_failures = 0
+
+    def _register_api_failure(self, doc_title: str, exc: Exception) -> None:
+        """Record an OpenAI API failure and abort loudly if the rate is too high.
+
+        Args:
+            doc_title: Title of the document being classified when the
+                failure occurred (for the abort message).
+            exc: The exception that was raised by the OpenAI call.
+
+        Raises:
+            ClassificationAbortedError: If the failure rate over
+                `_CLASSIFICATION_ERROR_CHECK_WINDOW` attempts reaches
+                `_CLASSIFICATION_ERROR_THRESHOLD`.
+        """
+        self._api_failures += 1
+        if self._api_attempts < self._CLASSIFICATION_ERROR_CHECK_WINDOW:
+            return
+        failure_rate = self._api_failures / self._api_attempts
+        if failure_rate >= self._CLASSIFICATION_ERROR_THRESHOLD:
+            raise ClassificationAbortedError(
+                f"OpenAI classification failure rate {failure_rate:.0%} "
+                f"({self._api_failures}/{self._api_attempts} attempts) reached "
+                f"the abort threshold ({self._CLASSIFICATION_ERROR_THRESHOLD:.0%}) "
+                f"within the first {self._CLASSIFICATION_ERROR_CHECK_WINDOW} "
+                f"attempts (last failure on '{doc_title}': {exc}). Aborting the "
+                "run instead of silently degrading every remaining document to "
+                "rule-based classification -- verify OPENAI_API_KEY is valid."
+            ) from exc
+
+    @retry(
+        stop=stop_after_attempt(3),
+        wait=wait_exponential(multiplier=1, min=4, max=10),
+        retry=retry_if_exception_type(_RETRYABLE_OPENAI_ERRORS),
+        reraise=True,
+    )
     async def classify_document(self, doc: ProcessedDocument) -> str:
-        """Classify document using LLM."""
+        """Classify document using LLM.
+
+        Transient errors (timeouts, connection issues, rate limits, 5xx)
+        propagate so the `@retry` decorator can retry them up to 3 times.
+        Non-transient errors (invalid/expired API key, missing permissions,
+        malformed request) propagate immediately without retrying, since
+        retrying an auth failure only wastes time and hides the real cause.
+
+        Raises:
+            ClassificationAbortedError: If sustained API failures cross the
+                abort threshold (see `_register_api_failure`).
+        """
         if not self.client:
             return self._rule_based_classification(doc)
-        
+
         prompt = f"""
         Classify the following documentation into one of these categories:
         - getting_started: Introduction, setup, installation guides
@@ -383,14 +481,15 @@ class DocumentSorter:
         - examples: Code examples, demos, samples
         - advanced: Advanced topics, optimization, scaling
         - troubleshooting: Error handling, debugging, common issues
-        
+
         Document Title: {doc.title}
         Document URL: {doc.original_url}
         First 500 characters: {doc.chunks[0].content[:500] if doc.chunks else ''}
-        
+
         Return only the category name.
         """
-        
+
+        self._api_attempts += 1
         try:
             response = await self.client.chat.completions.create(
                 model="gpt-4o-mini",  # 🚀 Fastest and 20x cheaper than gpt-4.1-mini
@@ -402,17 +501,22 @@ class DocumentSorter:
                 max_tokens=20,    # 🚀 Reduced - we only need category name
                 timeout=15        # 🚀 Add timeout to prevent hanging
             )
-            
+
             category = response.choices[0].message.content.strip().lower()
             if category in self.categories:
                 return category
             else:
                 logger.warning(f"LLM returned unknown category '{category}' for '{doc.title}', falling back to rule-based.")
                 return self._rule_based_classification(doc)
-                
-        except Exception as e:
-            logger.error(f"LLM classification failed for '{doc.title}': {e}, falling back to rule-based.")
-            return self._rule_based_classification(doc)
+
+        except _RETRYABLE_OPENAI_ERRORS as exc:
+            self._register_api_failure(doc.title, exc)
+            logger.warning(f"Transient OpenAI error classifying '{doc.title}' (will retry): {exc}")
+            raise
+        except _NON_RETRYABLE_OPENAI_ERRORS as exc:
+            self._register_api_failure(doc.title, exc)
+            logger.error(f"Non-retryable OpenAI error classifying '{doc.title}': {exc}")
+            raise
     
     def _rule_based_classification(self, doc: ProcessedDocument) -> str:
         """Fallback rule-based classification."""
@@ -500,29 +604,45 @@ class DocumentSorter:
             doc.complexity_score = complexity
     
     async def sort_documents(self, documents: list[ProcessedDocument]) -> list[ProcessedDocument]:
-        """Sort documents for optimal learning/embedding order."""
-        
+        """Sort documents for optimal learning/embedding order.
+
+        Raises:
+            ClassificationAbortedError: If the OpenAI classification failure
+                rate crosses the abort threshold (see
+                `DocumentSorter._register_api_failure`). This propagates out
+                of `sort_documents` rather than being absorbed into the
+                per-batch rule-based fallback, so a broken API key stops the
+                run instead of silently reclassifying every document.
+        """
+
         # 🚀 PARALLEL OpenAI classification instead of sequential
         import asyncio
-        
+
         logger.info(f"Classifying {len(documents)} documents with OpenAI (parallel batches)...")
-        
+
         # Classify documents in parallel batches to respect rate limits
         batch_size = 8  # Optimal for OpenAI rate limits
         total_batches = (len(documents) + batch_size - 1) // batch_size
-        
+
         for batch_num in range(total_batches):
             start_idx = batch_num * batch_size
             end_idx = min(start_idx + batch_size, len(documents))
             batch = documents[start_idx:end_idx]
-            
+
             # Create classification tasks for this batch
             batch_tasks = [self.classify_document(doc) for doc in batch]
-            
+
             # Process batch in parallel
             try:
                 categories = await asyncio.gather(*batch_tasks, return_exceptions=True)
-                
+
+                # A ClassificationAbortedError means sustained API failures
+                # crossed the abort threshold -- surface it immediately
+                # instead of treating it like an ordinary per-doc failure.
+                for category in categories:
+                    if isinstance(category, ClassificationAbortedError):
+                        raise category
+
                 # Assign results back to documents
                 for i, category in enumerate(categories):
                     if not isinstance(category, Exception):
@@ -530,15 +650,19 @@ class DocumentSorter:
                     else:
                         logger.warning(f"Classification failed for {batch[i].title}: {category}")
                         batch[i].category = self._rule_based_classification(batch[i])
-                
+
                 # Progress logging
                 processed = end_idx
                 logger.info(f"Classified batch {batch_num + 1}/{total_batches} ({processed}/{len(documents)} documents)")
-                
+
                 # Small delay between batches to respect rate limits
                 if batch_num < total_batches - 1:
                     await asyncio.sleep(0.2)
-                    
+
+            except ClassificationAbortedError:
+                # Sustained API failure -- propagate loudly, do not fall
+                # back to rule-based classification for the whole run.
+                raise
             except Exception as e:
                 logger.error(f"Batch {batch_num + 1} failed: {e}")
                 # Fallback to rule-based for this batch
@@ -635,7 +759,29 @@ class DocumentPostProcessor:
         self.checkpoint_interval = 100  # Save every 100 processed documents
         self.last_checkpoint = 0
         self.processing_start_time = None
-    
+
+    def _relative_to_input_dir(self, file_path: str | Path) -> Path | None:
+        """Compute `file_path` relative to `input_dir`, resolving both sides first.
+
+        A raw (unresolved) containment check silently breaks when one side
+        is relative and the other absolute -- the comparison just evaluates
+        False, and the caller's fallback quietly drops folder-structure
+        metadata for that document (flat filename, `source_folder: 'root'`)
+        with no error raised.
+
+        Args:
+            file_path: Path to a file expected to live under `input_dir`.
+
+        Returns:
+            The path relative to `input_dir` if `file_path` is genuinely
+            nested under it once both are resolved, otherwise `None`.
+        """
+        resolved_input_dir = self.input_dir.resolve()
+        resolved_file = Path(file_path).resolve()
+        if resolved_input_dir not in resolved_file.parents:
+            return None
+        return resolved_file.relative_to(resolved_input_dir)
+
     def save_checkpoint(self, phase: str, additional_data: dict | None = None) -> Path:
         """🛡️ Save processing checkpoint to prevent token loss."""
         import time
@@ -916,7 +1062,8 @@ class DocumentPostProcessor:
             # Determine output filename
             if flatten_output:
                 # Create a unique filename that preserves some path info
-                relative_path = Path(doc.file_path).relative_to(self.input_dir) if self.input_dir in Path(doc.file_path).parents else Path(doc.file_path).name
+                relative_to_input = self._relative_to_input_dir(doc.file_path)
+                relative_path = relative_to_input if relative_to_input is not None else Path(doc.file_path).name
                 path_parts = list(relative_path.parts[:-1])  # Exclude filename
                 
                 if path_parts:
@@ -964,7 +1111,7 @@ class DocumentPostProcessor:
                 'chunks': len(doc.chunks),
                 'complexity': doc.complexity_score,
                 'dependencies': doc.dependencies,
-                'source_folder': str(Path(doc.file_path).parent.relative_to(self.input_dir)) if self.input_dir in Path(doc.file_path).parents else 'root'
+                'source_folder': str(rel.parent) if (rel := self._relative_to_input_dir(doc.file_path)) is not None else 'root'
             })
         
         # Save summary

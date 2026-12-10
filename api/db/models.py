@@ -41,6 +41,17 @@ class User(Base):
         tier: Billing tier — "free", "pro", or "enterprise".
         stripe_customer_id: Stripe customer identifier.
         stripe_subscription_id: Active Stripe subscription identifier.
+        subscription_status: Raw Stripe subscription status string (e.g.
+            "active", "trialing", "past_due", "canceled", "unpaid",
+            "incomplete_expired") as last reported by a
+            ``customer.subscription.updated``/``.deleted`` webhook event.
+            ``None`` if the user has never had a Stripe subscription event.
+        current_period_end: UTC end of the current billing period, as
+            reported by Stripe. ``None`` if unknown/not applicable.
+        cancel_at_period_end: Whether the subscription is scheduled to
+            cancel at the end of the current period (set from a client
+            cancelling via the Stripe billing portal without an immediate
+            cancellation).
         created_at: UTC timestamp when the record was inserted.
     """
 
@@ -59,6 +70,15 @@ class User(Base):
     )
     stripe_subscription_id: Mapped[Optional[str]] = mapped_column(
         String(64), nullable=True
+    )
+    subscription_status: Mapped[Optional[str]] = mapped_column(
+        String(32), nullable=True
+    )
+    current_period_end: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    cancel_at_period_end: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False
     )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False
@@ -130,9 +150,20 @@ class Job(Base):
         pages_failed: Count of pages that encountered errors.
         progress: Completion percentage (0.0–100.0).
         error_message: Human-readable error if the job failed.
-        output_files: JSONB list of output file paths/URLs.
+        output_files: JSONB list of filenames (relative to the job's own
+            output directory) that a scrape actually wrote to disk --
+            populated via a directory scan
+            (``api.workers.scrape_worker._list_output_files``), NOT derived
+            from the crawled URLs. These are exactly the values the
+            download endpoint's *file* query parameter expects; see
+            ``summary`` for the separate list of crawled URLs.
         summary: JSONB arbitrary result metadata.
-        owner_key_id: API key that submitted the job.
+        owner_key_id: API key that submitted the job (set for jobs submitted
+            through the API-key-authenticated surface, e.g. POST /scrape).
+        owner_user_id: Public user_id that submitted the job directly through
+            the Clerk-authenticated dashboard (ADR-008), set instead of
+            ``owner_key_id`` when there is no API key involved. A job has
+            exactly one of the two set, never both.
     """
 
     __tablename__ = "jobs"
@@ -161,11 +192,13 @@ class Job(Base):
     output_files: Mapped[Optional[Any]] = mapped_column(JSONB, nullable=True)
     summary: Mapped[Optional[Any]] = mapped_column(JSONB, nullable=True)
     owner_key_id: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    owner_user_id: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
 
     __table_args__ = (
         Index("ix_jobs_job_id", "job_id"),
         Index("ix_jobs_owner_key_id", "owner_key_id"),
         Index("ix_jobs_owner_key_id_status", "owner_key_id", "status"),
+        Index("ix_jobs_owner_user_id", "owner_user_id"),
     )
 
     def __repr__(self) -> str:

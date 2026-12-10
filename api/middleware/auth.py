@@ -9,7 +9,7 @@ See ADR-004 for design rationale.
 import logging
 from typing import Optional
 
-from fastapi import Depends, HTTPException, Security
+from fastapi import Depends, HTTPException, Request, Security
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -24,6 +24,7 @@ _bearer_scheme = HTTPBearer(auto_error=False)
 
 
 async def get_api_key(
+    request: Request,
     credentials: Optional[HTTPAuthorizationCredentials] = Security(_bearer_scheme),
     db: AsyncSession = Depends(get_db_session),
 ) -> Optional[APIKey]:
@@ -32,7 +33,17 @@ async def get_api_key(
     This dependency does NOT raise on missing keys — use ``require_auth``
     for endpoints that require authentication.
 
+    On success, stashes the *verified* ``key_id`` on ``request.state``. This
+    is the single source of truth ``UsageTrackingMiddleware`` reads from
+    (see api/middleware/usage.py) — it lets the middleware, which runs
+    after route dependencies resolve, record usage under the
+    cryptographically verified key rather than a raw slice of the bearer
+    token. FastAPI/Starlette route handlers and the enclosing
+    ``BaseHTTPMiddleware`` share the same ``Request.state`` because it is
+    backed by the single ``scope["state"]`` dict for the request.
+
     Args:
+        request: The current request (used only to stash verified state).
         credentials: Parsed Bearer credentials (may be ``None``).
         db: Injected async database session.
 
@@ -44,6 +55,8 @@ async def get_api_key(
 
     repo = APIKeyRepository(db)
     api_key = await repo.verify(credentials.credentials)
+    if api_key is not None:
+        request.state.verified_api_key_id = api_key.key_id
     return api_key
 
 

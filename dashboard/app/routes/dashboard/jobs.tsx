@@ -2,6 +2,8 @@
 
 import { Briefcase, Loader2 } from "lucide-react";
 import { useState } from "react";
+import { JobResultDialog } from "~/components/dashboard/job-result-dialog";
+import { NewScrapeDialog } from "~/components/dashboard/new-scrape-dialog";
 import { Badge } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
 import {
@@ -71,24 +73,27 @@ export default function JobsPage() {
                     Track your scraping and processing jobs.
                   </CardDescription>
                 </div>
-                <Select
-                  value={statusFilter ?? "all"}
-                  onValueChange={(v) => {
-                    setStatusFilter(v === "all" ? undefined : v);
-                    setPage(1);
-                  }}
-                >
-                  <SelectTrigger className="w-36">
-                    <SelectValue placeholder="All statuses" />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="all">All statuses</SelectItem>
-                    <SelectItem value="pending">Pending</SelectItem>
-                    <SelectItem value="running">Running</SelectItem>
-                    <SelectItem value="completed">Completed</SelectItem>
-                    <SelectItem value="failed">Failed</SelectItem>
-                  </SelectContent>
-                </Select>
+                <div className="flex items-center gap-2">
+                  <Select
+                    value={statusFilter ?? "all"}
+                    onValueChange={(v) => {
+                      setStatusFilter(v === "all" ? undefined : v);
+                      setPage(1);
+                    }}
+                  >
+                    <SelectTrigger className="w-36">
+                      <SelectValue placeholder="All statuses" />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="all">All statuses</SelectItem>
+                      <SelectItem value="pending">Pending</SelectItem>
+                      <SelectItem value="running">Running</SelectItem>
+                      <SelectItem value="completed">Completed</SelectItem>
+                      <SelectItem value="failed">Failed</SelectItem>
+                    </SelectContent>
+                  </Select>
+                  <NewScrapeDialog />
+                </div>
               </CardHeader>
               <CardContent>
                 {isLoading ? (
@@ -121,6 +126,7 @@ export default function JobsPage() {
                           <TableHead>Status</TableHead>
                           <TableHead>Progress</TableHead>
                           <TableHead>Created</TableHead>
+                          <TableHead className="text-right">Result</TableHead>
                         </TableRow>
                       </TableHeader>
                       <TableBody>
@@ -156,6 +162,9 @@ export default function JobsPage() {
                             </TableCell>
                             <TableCell className="text-muted-foreground text-sm">
                               {new Date(job.created_at).toLocaleString()}
+                            </TableCell>
+                            <TableCell className="text-right">
+                              <JobResultDialog job={job} />
                             </TableCell>
                           </TableRow>
                         ))}

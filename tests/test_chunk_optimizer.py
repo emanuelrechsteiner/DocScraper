@@ -458,12 +458,44 @@ class TestNormalizeHeadings:
         assert 1 not in heading_stats
 
     def test_only_counts_used_levels(self, optimizer):
-        """Only heading levels that actually appear have entries."""
-        content = "# H1\n\n### H3\n"
+        """Only heading levels that actually appear (post-normalization)
+        have entries. H1 followed by a *legal* H2 has no H3 in the output.
+        """
+        content = "# H1\n\n## H2\n"
         _, heading_stats = optimizer._normalize_headings(content)
         assert 1 in heading_stats
-        assert 3 in heading_stats
-        assert 2 not in heading_stats
+        assert 2 in heading_stats
+        assert 3 not in heading_stats
+
+    def test_illegal_heading_jump_is_clamped(self, optimizer):
+        """Fix B: an H1 -> H3 jump (skipping H2) is clamped to H1 -> H2 so
+        the hierarchy stays contiguous, per the "Ensures proper H1->H2->H3
+        nesting" contract this function actually implements now.
+        """
+        content = "# H1\n\n### H3\n"
+        normalized, heading_stats = optimizer._normalize_headings(content)
+        assert 1 in heading_stats
+        assert 2 in heading_stats
+        assert 3 not in heading_stats
+        assert "## H3" in normalized
+        assert "### H3" not in normalized
+
+    def test_decreasing_heading_jump_is_not_clamped(self, optimizer):
+        """A decreasing jump (H3 -> H1, starting a new top-level section)
+        is always legal Markdown and must be left untouched.
+        """
+        content = "# Intro\n\n## Sub\n\n### Deep\n\n# New Chapter\n"
+        normalized, _ = optimizer._normalize_headings(content)
+        assert normalized == content
+
+    def test_first_heading_never_clamped(self, optimizer):
+        """The very first heading in a document may start at any level --
+        there is no previous level for it to violate.
+        """
+        content = "#### Deep Start\n\nBody.\n"
+        normalized, heading_stats = optimizer._normalize_headings(content)
+        assert normalized == content
+        assert heading_stats == {4: 1}
 
     def test_content_is_returned_unchanged(self, optimizer):
         """The normalized content string is identical to the input."""

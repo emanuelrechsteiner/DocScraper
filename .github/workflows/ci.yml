@@ -110,6 +110,50 @@ jobs:
       - name: Run tests
         run: pytest tests/ -v --tb=short
 
+  frontend:
+    name: Frontend (dashboard)
+    runs-on: ubuntu-latest
+
+    defaults:
+      run:
+        working-directory: dashboard
+
+    env:
+      # Dummy, non-functional values. `react-router build` only TRANSFORMS
+      # and bundles the app — app/lib/env-validation.ts's
+      # `validateEnvironment()` runs at request/runtime (root.tsx's loader),
+      # not at build time, so these are not strictly required for the build
+      # to succeed today (verified locally: build succeeds with these
+      # unset too). They are set anyway as a defensive default so a future
+      # build-time check (e.g. added by an upstream Clerk/Vite plugin
+      # version) does not newly break this job. Never set real secrets here.
+      VITE_CLERK_PUBLISHABLE_KEY: "pk_test_ZHVtbXktY2ktZG9tYWluLmNsZXJrLmFjY291bnRzLmRldiQ"
+      CLERK_SECRET_KEY: "sk_test_dummy0000000000000000000000000000000000000000"
+      VITE_PARSIFY_API_URL: "http://localhost:8000"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: dashboard/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Type check
+        run: npm run typecheck
+
+      - name: Run tests
+        run: npm run test
+
+      - name: Build
+        run: npm run build
+
   docker:
     name: Docker Build
     runs-on: ubuntu-latest

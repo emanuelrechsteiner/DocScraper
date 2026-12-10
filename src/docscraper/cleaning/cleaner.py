@@ -122,6 +122,124 @@ class CleaningResult:
         }
 
 
+class _CodeSpanProtector:
+    """Protects fenced code blocks and inline code spans from pattern cleaning.
+
+    ``RuleBasedCleaner.clean()`` applies 25+ regex patterns (see ``rules.py``)
+    plus whitespace normalization directly across the whole document. Those
+    patterns are designed to strip navigation/boilerplate prose -- but
+    applied blindly they also match legitimate content *inside* code
+    examples (e.g. a bash snippet that echoes "Was this page helpful?", or
+    a markdown tutorial showing a ``](url)`` link fragment). This protector
+    extracts fenced code blocks (``` ``` ``` / ``~~~``, including unclosed
+    fences that run to end-of-document, fences using 3+ delimiter
+    characters, and fences indented inside list items) and inline code
+    spans (`` `code` ``, ` ``code`` `) into single-line, pattern-proof
+    placeholders before cleaning runs, then restores the original text
+    byte-for-byte afterwards.
+
+    Placeholders use NUL-wrapped tokens (``\\x00...\\x00``). None of the
+    patterns in ``rules.py`` reference control characters, so a placeholder
+    can never itself trigger a pattern -- this is verified by
+    ``tests/test_cleaning_hardening.py``.
+
+    A fresh instance must be created per ``clean()`` call -- it accumulates
+    per-call state and is not safe to reuse or share across calls.
+    """
+
+    # Opening fence: optional leading indent, 3+ backticks or tildes, then
+    # an optional (untouched) info string. Leading indent is intentionally
+    # unrestricted (not capped at 3 spaces per strict CommonMark) so fences
+    # nested deeper inside list items are still recognized.
+    _FENCE_OPEN_RE = re.compile(r'^([ \t]*)(`{3,}|~{3,})([^\n]*)$')
+
+    # Inline code spans: prefer the double-backtick form (used to wrap
+    # literal backticks) before falling back to the single-backtick form.
+    # Both are bounded to non-newline content, so this cannot cross into a
+    # multi-line match and cannot backtrack catastrophically (no nested
+    # unbounded quantifiers -- see rules.py ReDoS hardening).
+    _INLINE_CODE_RE = re.compile(r'``[^`\n]*(?:`[^`\n]+)*``|`[^`\n]+`')
+
+    def __init__(self) -> None:
+        self._code_blocks: list[str] = []
+        self._inline_spans: list[str] = []
+
+    def protect(self, content: str) -> str:
+        """Replace fenced code blocks and inline code with opaque placeholders."""
+        content = self._protect_fenced_blocks(content)
+        content = self._protect_inline_code(content)
+        return content
+
+    def restore(self, content: str) -> str:
+        """Restore the original fenced code blocks and inline code spans."""
+        for i, span in enumerate(self._inline_spans):
+            content = content.replace(self._inline_placeholder(i), span, 1)
+        for i, block in enumerate(self._code_blocks):
+            content = content.replace(self._block_placeholder(i), block, 1)
+        return content
+
+    @staticmethod
+    def _block_placeholder(index: int) -> str:
+        return f"\x00DSCRAPER_CODEBLOCK_{index:06d}\x00"
+
+    @staticmethod
+    def _inline_placeholder(index: int) -> str:
+        return f"\x00DSCRAPER_INLINECODE_{index:06d}\x00"
+
+    def _protect_fenced_blocks(self, content: str) -> str:
+        """Extract fenced code blocks line-by-line (not via a single regex).
+
+        A line-based scanner -- rather than a regex spanning the whole
+        document -- is used deliberately: it is the only way to correctly
+        resolve unbalanced/nested fences (an outer fence of N backticks is
+        only closed by a line of >= N of the *same* character) and an
+        unterminated trailing fence (which, per CommonMark, runs to the end
+        of the document) without introducing the same class of ambiguous,
+        backtracking-prone regex this whole task is hardening against.
+        """
+        lines = content.split('\n')
+        out: list[str] = []
+        n = len(lines)
+        i = 0
+        while i < n:
+            match = self._FENCE_OPEN_RE.match(lines[i])
+            if match is None:
+                out.append(lines[i])
+                i += 1
+                continue
+
+            fence_char = match.group(2)[0]
+            fence_len = len(match.group(2))
+
+            close_idx = None
+            for j in range(i + 1, n):
+                stripped = lines[j].strip()
+                if stripped and set(stripped) == {fence_char} and len(stripped) >= fence_len:
+                    close_idx = j
+                    break
+
+            # Unterminated fence: per CommonMark, an unclosed code fence
+            # extends to the end of the document rather than being treated
+            # as plain text.
+            end_idx = close_idx if close_idx is not None else n - 1
+
+            block_text = '\n'.join(lines[i:end_idx + 1])
+            placeholder_index = len(self._code_blocks)
+            self._code_blocks.append(block_text)
+            out.append(self._block_placeholder(placeholder_index))
+            i = end_idx + 1
+
+        return '\n'.join(out)
+
+    def _protect_inline_code(self, content: str) -> str:
+        def _replace(match: re.Match) -> str:
+            index = len(self._inline_spans)
+            self._inline_spans.append(match.group(0))
+            return self._inline_placeholder(index)
+
+        return self._INLINE_CODE_RE.sub(_replace, content)
+
+
 class RuleBasedCleaner:
     """Rule-based content cleaning using pattern matching"""
 
@@ -156,7 +274,12 @@ class RuleBasedCleaner:
         if not content or not content.strip():
             return "", {"patterns_applied": 0, "total_replacements": 0, "removed_sections": [], "confidence_score": 0.0}
 
-        cleaned = content
+        # Protect fenced code blocks + inline code before any pattern runs
+        # (and before whitespace normalization) so cleaning patterns can
+        # never match content that merely *looks* like navigation/boilerplate
+        # inside a code example. See _CodeSpanProtector for rationale.
+        protector = _CodeSpanProtector()
+        cleaned = protector.protect(content)
         metadata = {
             "patterns_applied": 0,
             "total_replacements": 0,
@@ -179,6 +302,7 @@ class RuleBasedCleaner:
             metadata["confidence_score"] = 1.0
 
         cleaned = self._normalize_whitespace(cleaned)
+        cleaned = protector.restore(cleaned)
         cleaned = self._extract_main_content(cleaned)
         metadata["structure_score"] = self._calculate_structure_score(cleaned)
 

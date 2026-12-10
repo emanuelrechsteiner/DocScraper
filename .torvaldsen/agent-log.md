@@ -117,3 +117,114 @@
 - Optional cleanup cycle (`ruff --fix`, fix test-collection errors) before new features.
 - Future work via `/issue #42`…; review whether the dashboard already satisfies #42.
 - Consider `/phase-gate` discipline going forward now that the baseline is clean.
+
+- [Auto-handoff written: 2026-07-25 → `/Volumes/NvME-Satechi/1-PROJECTS/Development/PHASE_IV/DocScraper/.torvaldsen/handoff-2026-07-25-baf88c3a.md`]
+
+---
+
+## 2026-07-25 — Audit, Hardening & Dashboard Repair (SC002)
+
+**Agent:** Claude Fable 5 as team lead, coordinating 13 specialised sub-agents
+**Phase:** post-baseline (SC002)
+**Branch:** `fix/api-auth-ssrf-hardening` (local only — not pushed, no PR)
+
+### What I Did
+
+Ran a full audit (four parallel read-only agents: `api/`, `src/docscraper/`, UI
+inventory, quality baseline), then fixed the findings in successive waves with
+file-disjoint sub-agents.
+
+**Audit result: 31 findings — 5 CRITICAL, 8 HIGH, 11 MEDIUM, 7 LOW.**
+
+The four CRITICAL API findings were independently verified before any fix was
+dispatched (they were severe enough not to take on trust):
+
+1. `require_auth` existed in `api/middleware/auth.py` but was **imported by no
+   router** — every `/api/v1/*` endpoint was anonymous. No auth middleware, no
+   router-level `dependencies=` either.
+2. `user_id: str = "user_default"` was a plain query parameter in 7 places →
+   `POST /auth/keys?user_id=<victim>` returned the victim's fresh raw API key.
+3. SSRF: `HttpUrl` only checks syntax — cloud-metadata (`169.254.169.254`) and
+   loopback targets were reachable, both as scrape target and as `webhook_url`.
+4. Path traversal: `ProcessRequest.input_dir` was a free string handed to the
+   processor → `{"input_dir": "/etc"}` processed arbitrary host directories.
+
+Fifth CRITICAL (library): the documented `PostScraperCleaner` had **lost** the
+code-block protection its older sibling `DocumentCleaner` still had — cleaning
+patterns could rewrite content *inside* fenced code blocks. The existing test
+`test_preserves_code_blocks` ran against the other cleaner and never caught it.
+
+Beyond the audit list, the fix agents surfaced further defects:
+- Rate limiting was not merely misconfigured but **never active at all** — the
+  slowapi `Limiter` was wired to neither `SlowAPIMiddleware` nor any decorator.
+- Usage was recorded under a slice of the raw bearer token while being read by
+  verified `key_id` — usage reporting was structurally always empty.
+- `pages_scraped` could never be non-zero: only the request middleware called
+  `record()`, and it never had a page count (a scrape returns 202 immediately).
+- `output_files` held the **visited URLs**, not on-disk filenames — the new
+  download workflow would have 404'd on every click.
+- `output_format` was accepted by the API and silently ignored by the engine.
+- `stripe>=8.0.0` in `requirements.txt` predates the SDK's async API entirely —
+  a clean install would have resolved a version where the async fix cannot work.
+- `tests/test_directory_mirroring.py` returned `False` instead of asserting, so
+  it could never fail; it was also a manual smoke script with a hardcoded
+  personal absolute path and a live OpenAI call.
+
+**Dashboard (SC002):** the SC001 frontend called `/api/v1/dashboard/*` endpoints
+that were never implemented beyond `/dashboard/me`, and the two core workflows
+(start a scrape, retrieve results) existed only in the Tkinter GUIs. Built the
+Clerk-authenticated `api/routers/dashboard/` package (7 modules, 14 endpoints)
+plus the frontend for both workflows. Closed the API-key bootstrap gap the auth
+hardening created (keys are now minted from the dashboard session, as ADR-008
+anticipated). Frontend went from zero tests and no CI coverage to 76 tests and
+its own CI job.
+
+### Key Decisions
+
+1. **Repair and extend the existing React dashboard** rather than build a new
+   GUI or modernise Tkinter — its stack (React 19, React Router v7, Tailwind v4,
+   shadcn/Radix, Clerk) is already current; the gap was the missing backend
+   surface, not the design. Approved by the human, recorded as SC002.
+2. **Rate limiting and usage keyed on `User`, not API key** — see ADR-009.
+3. **Dead `MemoryAdaptiveDispatcher` removed rather than wired in.** Verified
+   against installed crawl4ai 0.8.5: `arun()` takes no `dispatcher`; only
+   `arun_many()` does, and switching to it would bypass `scrape_page()` — the
+   override point `GUIScraper` relies on for live progress. Wiring it in would
+   have silently broken GUI progress reporting.
+4. **No history surgery** for two commits (`9702d82`, `11ef32d`) that picked up
+   foreign-but-correct changes via the shared git index; documented instead.
+
+### Honest Gaps (fail-loud)
+
+- **DNS rebinding** on the SSRF guard is narrowed, not closed — nothing pins the
+  validated IP into the subsequent connection. Documented in `url_guard.py`.
+- **Usage display is not multi-worker safe**: enforcement counts via Redis
+  across processes, but `get_summary`/`get_daily_breakdown` still read
+  process-local state. Must be closed before scaling beyond one worker.
+- **Cancelled jobs** are terminal now, but no cancel endpoint exists anywhere,
+  so that path is unreachable by any real workflow.
+- **Only in the Tkinter GUIs**, with no API route and therefore no web UI:
+  cleaning-rule toggles, chunking parameters, per-job cost caps, config presets.
+- The **audit's ReDoS claim was empirically disproved** for the named patterns
+  (no trailing anchor → no catastrophic backtracking). The DOTALL fix is still
+  correct, but for a different reason: greedy `.*` could swallow an entire
+  unrelated following section. Recorded rather than overclaimed.
+- Two commits carry foreign-but-correct content (see Key Decision 4).
+
+### Verification
+
+803 pytest passed / 4 skipped (baseline 570) · ruff clean · mypy clean
+(`api/` 48 files, `src/` 21 files) · frontend typecheck clean (was 3 errors) ·
+76 frontend tests passed (were none) · frontend build clean.
+`alembic heads` shows a single head — the two new migrations, authored by two
+concurrent agents, chain linearly.
+
+### What's Next
+
+- **Human approval required** for three irreversible operations: push the
+  branch, open the PR, apply the migrations (`alembic upgrade head`).
+- Follow-ups, none blocking: split oversized modules (`processor.py` 1186 lines
+  is the worst and is the structural root cause behind the two diverging
+  cleaning engines); migrate usage display to Postgres for multi-worker
+  correctness; `ProcessRequest.output_format` has the same silent-fallback
+  pattern that was just fixed on `ScrapeRequest`.

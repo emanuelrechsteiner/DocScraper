@@ -6,115 +6,51 @@ Crawls entire documentation websites and converts pages to markdown files.
 from __future__ import annotations
 
 import asyncio
-import re
 import json
 from datetime import datetime
-from urllib.parse import urljoin, urlparse
+from urllib.parse import urlparse
 import logging
 from pathlib import Path
 
 from crawl4ai import AsyncWebCrawler, CrawlerRunConfig, CacheMode
-from crawl4ai import MemoryAdaptiveDispatcher, RateLimiter
-from crawl4ai import CrawlerMonitor, DisplayMode
 from bs4 import BeautifulSoup
+
+from ..utils.scraper_helpers import (
+    clean_filename,
+    extract_internal_links,
+    is_valid_doc_url,
+    save_content,
+)
 
 logger = logging.getLogger(__name__)
 
 
 class DocumentationScraper:
     """Scrapes documentation websites and saves content as markdown files."""
-    
+
     def __init__(self, output_dir: str = "scraped_docs"):
         self.output_dir = Path(output_dir)
-        self.output_dir.mkdir(exist_ok=True)
+        self.output_dir.mkdir(parents=True, exist_ok=True)
         self.visited_urls: set[str] = set()
         self.failed_urls: set[str] = set()
         self.domain: str | None = None
         self.should_stop = False
-        
+
     def _is_valid_doc_url(self, url: str) -> bool:
         """Check if URL is a valid documentation page."""
-        if not url or not self.domain:
-            return False
-            
-        parsed = urlparse(url)
-        
-        # Must be same domain
-        if parsed.netloc != self.domain:
-            return False
-            
-        # Skip non-documentation URLs
-        skip_patterns = [
-            r'/api/', r'/login', r'/signup', r'/auth/', 
-            r'\.pdf$', r'\.zip$', r'\.tar\.gz$',
-            r'#', r'mailto:', r'javascript:', 
-            r'/download/', r'/releases/download/'
-        ]
-        
-        for pattern in skip_patterns:
-            if re.search(pattern, url.lower()):
-                return False
-                
-        return True
-    
+        return is_valid_doc_url(url, self.domain)
+
     def _clean_filename(self, url: str) -> str:
         """Convert URL to a safe filename."""
-        parsed = urlparse(url)
-        path = parsed.path.strip('/')
-        
-        if not path:
-            path = "index"
-            
-        # Replace special characters
-        filename = re.sub(r'[^\w\-_\.]', '_', path)
-        filename = re.sub(r'_+', '_', filename)
-        
-        if not filename.endswith('.md'):
-            filename += '.md'
-            
-        return filename
-    
+        return clean_filename(url)
+
     def _extract_internal_links(self, html: str, base_url: str) -> list[str]:
         """Extract all internal documentation links from HTML."""
-        soup = BeautifulSoup(html, 'html.parser')
-        links = set()
-        
-        for tag in soup.find_all(['a', 'link']):
-            href = tag.get('href')
-            if href:
-                absolute_url = urljoin(base_url, href)
-                if self._is_valid_doc_url(absolute_url):
-                    # Remove fragments and normalize
-                    parsed = urlparse(absolute_url)
-                    clean_url = f"{parsed.scheme}://{parsed.netloc}{parsed.path}"
-                    if parsed.query:
-                        clean_url += f"?{parsed.query}"
-                    links.add(clean_url)
-                    
-        return list(links)
-    
+        return extract_internal_links(html, base_url, self.domain)
+
     def _save_content(self, url: str, content: str, metadata: dict) -> str:
         """Save content to markdown file."""
-        filename = self._clean_filename(url)
-        filepath = self.output_dir / filename
-        
-        # Create subdirectories if needed
-        filepath.parent.mkdir(parents=True, exist_ok=True)
-        
-        # Add metadata header
-        markdown_content = f"""---
-url: {url}
-scraped_at: {metadata.get('scraped_at', datetime.now().isoformat())}
-title: {metadata.get('title', 'Untitled')}
----
-
-{content}
-"""
-        
-        with open(filepath, 'w', encoding='utf-8') as f:
-            f.write(markdown_content)
-            
-        return str(filepath)
+        return save_content(self.output_dir, url, content, metadata)
     
     async def scrape_page(self, crawler, url: str) -> dict | None:
         """Scrape a single page and extract links."""
@@ -163,51 +99,53 @@ title: {metadata.get('title', 'Untitled')}
             return None
     
     async def scrape_documentation(self, start_url: str, max_pages: int = 1000) -> None:
-        """Scrape entire documentation website starting from a URL."""
+        """Scrape entire documentation website starting from a URL.
+
+        Concurrency note (2026-07, hardening pass):
+            The only concurrency/throttling bound in this method is the
+            manual ``batch_size = min(10, ...)`` below, fanned out via
+            ``asyncio.gather`` over per-page ``self.scrape_page(...)`` calls.
+            There is deliberately **no** memory-based throttling.
+
+            An earlier version constructed a ``crawl4ai`` ``RateLimiter`` +
+            ``CrawlerMonitor`` + ``MemoryAdaptiveDispatcher`` here (with a
+            three-level fallback for API drift) but never passed the
+            dispatcher into a crawl call, so it had zero effect -- pure dead
+            weight. It was removed rather than "properly wired" after
+            verifying, against the installed ``crawl4ai==0.8.5`` package,
+            that dispatcher-based throttling is fundamentally incompatible
+            with this class's per-page hook architecture:
+
+            - ``AsyncWebCrawler.arun()`` (used for each individual page
+              below) has no ``dispatcher`` parameter at all -- dispatchers
+              only plug into ``AsyncWebCrawler.arun_many()`` /
+              ``MemoryAdaptiveDispatcher.run_urls()``, which take a full
+              URL list and perform the fetching *themselves*, internally.
+            - Switching to ``arun_many()`` would mean crawl4ai does the
+              fetch step directly, bypassing ``self.scrape_page()`` per
+              URL. That per-page method is a public override point --
+              ``GUIScraper`` in ``gui/scraper_gui.py`` subclasses
+              ``DocumentationScraper`` and overrides ``scrape_page()`` to
+              stream per-page progress into the GUI log. Routing the fetch
+              through the dispatcher would silently stop calling that
+              override, breaking GUI progress reporting with no error.
+
+            If real memory-adaptive throttling is wanted here, it requires
+            either restructuring the crawl loop to hand ``arun_many()`` the
+            full frontier per round (dropping the override hook, or
+            re-implementing progress callbacks via ``CrawlerRunConfig``
+            hooks instead), or a manual memory check before each batch --
+            neither of which this hardening pass scopes in. Until then,
+            ``batch_size`` (capped at 10 concurrent pages) is the only
+            defense against unbounded memory growth from parallel crawls.
+        """
         # Parse domain
         parsed = urlparse(start_url)
         self.domain = parsed.netloc
-        
+
         logger.info(f"Starting documentation scrape for domain: {self.domain}")
         logger.info(f"Output directory: {self.output_dir}")
-        
-        # Initialize crawler with rate limiting
-        rate_limiter = RateLimiter(
-            base_delay=(1.0, 2.0),
-            max_delay=30.0,
-            max_retries=3
-        )
-        
-        # Try to create monitor with fallback
-        try:
-            monitor = CrawlerMonitor(
-                display_mode=DisplayMode.DETAILED
-            )
-            
-            _dispatcher = MemoryAdaptiveDispatcher(
-                rate_limiter=rate_limiter,
-                monitor=monitor,
-                max_session_permit=5,  # Concurrent crawls
-                memory_threshold_percent=80.0
-            )
-        except TypeError:
-            # Fallback: Create monitor without parameters or no monitor
-            try:
-                monitor = CrawlerMonitor()
-                _dispatcher = MemoryAdaptiveDispatcher(
-                    rate_limiter=rate_limiter,
-                    monitor=monitor,
-                    max_session_permit=5,
-                    memory_threshold_percent=80.0
-                )
-            except (TypeError, Exception):
-                # No monitor fallback
-                _dispatcher = MemoryAdaptiveDispatcher(
-                    rate_limiter=rate_limiter,
-                    max_session_permit=5,
-                    memory_threshold_percent=80.0
-                )
-        
+
         # URLs to process
         urls_to_crawl = {start_url}
         self.visited_urls = set()

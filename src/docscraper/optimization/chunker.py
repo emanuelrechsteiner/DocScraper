@@ -13,6 +13,12 @@ import re
 import logging
 from dataclasses import dataclass, field
 
+from .markdown_structure import (
+    compute_boundary_line_indices,
+    detect_fence_states,
+    detect_table_row_flags,
+)
+
 logger = logging.getLogger(__name__)
 
 
@@ -119,23 +125,71 @@ class ChunkOptimizer:
 
     def _normalize_headings(self, content: str) -> tuple[str, dict[int, int]]:
         """
-        Normalize heading hierarchy and count by level.
-        Ensures proper H1->H2->H3 nesting.
+        Normalize heading hierarchy and count headings by (normalized) level.
+
+        Fix B (2026-07): this used to only *count* heading levels while
+        claiming to "ensure proper H1->H2->H3 nesting" -- no renumbering
+        ever happened. This implementation actually enforces that
+        contract: an illegal jump in the heading hierarchy (e.g. an H1
+        immediately followed by an H4, skipping H2/H3) is clamped down to
+        the next valid level (H1 -> H2) so a reader/embedder never sees an
+        unexplained jump.
+
+        Design choices, made explicit because both are defensible:
+          - Only *increasing* jumps of more than one level are clamped
+            (H1 -> H4 becomes H1 -> H2). Decreasing jumps are always legal
+            Markdown (H3 -> H1 is a normal "back to a new top-level
+            section" and is left untouched) -- clamping those would
+            destroy real document structure, not fix a mistake.
+          - The very *first* heading encountered is never clamped,
+            regardless of its level: a document is allowed to start at H2
+            or H3 (e.g. a fragment embedded inside a larger doc). There is
+            no "previous level" to violate yet.
+          - Headings inside a fenced code block (e.g. a Python comment
+            ``# like this`` or a Markdown example showing ``## heading``
+            as literal text) are never treated as headings at all -- see
+            `markdown_structure.detect_fence_states`. This is a real bug
+            class in this codebase: without it, a code sample that happens
+            to contain a line starting with ``#`` would corrupt both the
+            heading count and the hierarchy-clamping logic.
+
+        Returns:
+            (normalized_content, heading_levels) where heading_levels maps
+            heading level -> count, using the *normalized* (post-clamp)
+            levels, and omits levels below the lowest level actually
+            present (after normalization) -- preserving the historical
+            "prune unused levels below minimum" behavior.
         """
         lines = content.split("\n")
+        fence_states = detect_fence_states(lines)
         heading_levels = {i: 0 for i in range(1, 7)}
         min_level = 7
-        adjusted_lines = []
+        prev_level: int | None = None
+        adjusted_lines: list[str] = []
 
-        for line in lines:
+        for line, state in zip(lines, fence_states):
+            if state != "outside":
+                adjusted_lines.append(line)
+                continue
+
             match = self.HEADING_PATTERN.match(line)
-            if match:
-                level = len(match.group(1))
-                heading_levels[level] += 1
-                min_level = min(min_level, level)
+            if not match:
                 adjusted_lines.append(line)
+                continue
+
+            raw_level = len(match.group(1))
+            heading_text = match.group(2)
+
+            if prev_level is not None and raw_level > prev_level + 1:
+                effective_level = prev_level + 1
             else:
-                adjusted_lines.append(line)
+                effective_level = raw_level
+
+            heading_levels[effective_level] += 1
+            min_level = min(min_level, effective_level)
+            prev_level = effective_level
+
+            adjusted_lines.append(f"{'#' * effective_level} {heading_text}")
 
         # Remove empty heading levels below minimum
         if min_level > 1:
@@ -151,92 +205,205 @@ class ChunkOptimizer:
         """
         Mark semantic boundaries for optimal chunking.
         Boundaries: headings, code blocks, tables, major gaps.
-        """
-        boundaries = []
-        lines = content.split("\n")
-        char_pos = 0
 
+        Fix A (2026-07): boundary detection is now fence-aware, delegating
+        to `markdown_structure.compute_boundary_line_indices`. Two bugs
+        this fixes:
+          - A fence line using ``~~~`` (or any run of 3+ tildes) never
+            produced a boundary before -- only a literal ``` prefix did.
+          - A line inside a fenced code block that happens to start with
+            ``# `` (a Python comment) or match the table-row pattern (a
+            debug print of ``| a | b |``) was previously marked as a
+            heading/table boundary. It no longer is.
+
+        The `char_pos`-based return contract (character offsets, not line
+        indices) is preserved unchanged for existing callers/tests --
+        internally this now computes boundaries in line-index space (via
+        `markdown_structure`) once, and converts to character offsets.
+        """
+        lines = content.split("\n")
+        fence_states = detect_fence_states(lines)
+        boundary_line_indices = compute_boundary_line_indices(
+            lines, fence_states, self.TABLE_PATTERN
+        )
+
+        boundaries: list[int] = []
+        char_pos = 0
         for i, line in enumerate(lines):
-            # Track character position
-            line_start = char_pos
+            if i in boundary_line_indices:
+                boundaries.append(char_pos)
             char_pos += len(line) + 1  # +1 for newline
 
-            # Major heading (H1, H2) boundary
-            if line.startswith("# ") or line.startswith("## "):
-                boundaries.append(line_start)
-
-            # Code block start
-            if line.strip().startswith("```"):
-                boundaries.append(line_start)
-
-            # Table line
-            if self.TABLE_PATTERN.match(line):
-                boundaries.append(line_start)
-
-            # Multiple blank lines
-            if i > 0 and line.strip() == "" and (
-                i + 1 < len(lines) and lines[i + 1].strip() == ""
-            ):
-                boundaries.append(line_start)
-
-        return content, sorted(list(set(boundaries)))
+        return content, sorted(set(boundaries))
 
     def split_into_chunks(self, content: str) -> list[str]:
         """
-        Split content into chunks respecting token limits and boundaries.
-        Returns list of chunk strings.
+        Split content into chunks respecting token limits and semantic
+        boundaries, and NEVER breaking inside an open fenced code block or
+        in the middle of a Markdown table.
+
+        Fix A (2026-07): the previous implementation accumulated lines
+        purely by token count and cut wherever the budget was exceeded,
+        completely ignoring `_mark_semantic_boundaries` -- a >chunk_size
+        code example would be sliced mid-fence, leaving one chunk with an
+        unclosed ``` and the next starting with a dangling one. This
+        version:
+          1. Prefers cutting at the most recent semantic boundary (H1/H2
+             heading, fence delimiter, table row, blank-line paragraph
+             gap) found within the chunk being built, falling back to
+             cutting exactly at the token limit when no boundary was seen
+             (this preserves the old, purely size-driven behavior for
+             plain-text content with no structure -- see the "no
+             boundaries present" branch below).
+          2. Treats an open fence and a contiguous table run as atomic:
+             a cut is never permitted while inside either, no matter how
+             far over `chunk_size` the running total grows.
+
+        Oversized single code block -- documented strategy: when a single
+        fenced code block (or table) is larger than `chunk_size` on its
+        own, this method lets the enclosing chunk EXCEED `chunk_size`
+        rather than split the block with a re-opened fence. Chosen over
+        "split + reopen fence with language tag" because:
+          - It guarantees every returned chunk has a balanced fence count
+            (open count == close count) with zero risk of a subtly
+            malformed re-opened fence (wrong/missing language tag on the
+            continuation, an off-by-one line dropped or duplicated at the
+            reopen boundary, broken indentation for a fence nested in a
+            list item).
+          - A code example's meaning is per-function/per-snippet; slicing
+            it even at an otherwise "safe" line still hands an embedding
+            model half an example -- reopening the fence buys little
+            semantic value over simply keeping the block whole, oversized.
+          - `avg_chunk_size` in the caller-facing metadata is already only
+            an estimate; one oversized-but-structurally-valid chunk is
+            safer than two cheaper-looking but broken ones.
+
+        Returns:
+            List of chunk strings (each stripped of leading/trailing
+            whitespace). Never returns a chunk with an unterminated fence
+            unless the SOURCE document itself has an unterminated fence
+            (see `markdown_structure.detect_fence_states` -- in that case
+            the trailing, never-closed fence content lands in the final
+            chunk verbatim; no content is dropped).
         """
         if not content or not content.strip():
             return []
 
-        chunks = []
-        current_chunk = ""
-        current_tokens = 0
-
-        # Simple line-based chunking
         lines = content.split("\n")
+        fence_states = detect_fence_states(lines)
+        table_row_flags = detect_table_row_flags(lines, fence_states, self.TABLE_PATTERN)
+        boundary_line_indices = compute_boundary_line_indices(
+            lines, fence_states, self.TABLE_PATTERN
+        )
 
-        for line in lines:
+        chunks: list[str] = []
+        chunk_lines: list[str] = []
+        chunk_tokens = 0
+        fence_open = False
+        prev_was_table_row = False
+        preferred_cut_at: int | None = None  # index into chunk_lines
+
+        for i, line in enumerate(lines):
+            state = fence_states[i]
+            is_table_row = table_row_flags[i]
+
+            # A cut immediately before `line` is safe only if no fence is
+            # currently open AND we are not mid-table (i.e. the previous
+            # line and this line are not both rows of the same table).
+            can_cut_here = not fence_open and not (prev_was_table_row and is_table_row)
+
+            if can_cut_here and chunk_lines and i in boundary_line_indices:
+                preferred_cut_at = len(chunk_lines)
+
             line_tokens = self._estimate_tokens(line)
-            line_with_newline = line + "\n"
 
-            # Check if adding this line exceeds chunk size
             if (
-                current_tokens + line_tokens > self.chunk_size
-                and current_chunk.strip()
+                chunk_tokens + line_tokens > self.chunk_size
+                and chunk_lines
+                and can_cut_here
             ):
-                # Save current chunk
-                chunks.append(current_chunk.strip())
-
-                # Start new chunk with overlap
-                if self.overlap > 0:
-                    overlap_lines = self._get_overlap_lines(current_chunk)
-                    current_chunk = overlap_lines + line_with_newline
-                    current_tokens = self._estimate_tokens(current_chunk)
+                if preferred_cut_at is not None and 0 < preferred_cut_at < len(chunk_lines):
+                    cut_at = preferred_cut_at
                 else:
-                    current_chunk = line_with_newline
-                    current_tokens = line_tokens
-            else:
-                current_chunk += line_with_newline
-                current_tokens += line_tokens
+                    # No usable semantic boundary was seen in this window --
+                    # fall back to cutting exactly at the limit, matching
+                    # the original (pre-Fix-A) behavior for unstructured
+                    # content.
+                    cut_at = len(chunk_lines)
 
-        # Add final chunk
-        if current_chunk.strip():
-            chunks.append(current_chunk.strip())
+                finished_lines = chunk_lines[:cut_at]
+                remainder_lines = chunk_lines[cut_at:]
+
+                finished_text = "\n".join(finished_lines).strip()
+                if finished_text:
+                    chunks.append(finished_text)
+
+                if self.overlap > 0:
+                    overlap_text = self._get_overlap_lines("\n".join(finished_lines))
+                    overlap_lines = overlap_text.split("\n") if overlap_text else []
+                else:
+                    overlap_lines = []
+
+                chunk_lines = overlap_lines + remainder_lines
+                chunk_tokens = (
+                    self._estimate_tokens("\n".join(chunk_lines)) if chunk_lines else 0
+                )
+                preferred_cut_at = None
+                # `can_cut_here` being True is exactly the guarantee that no
+                # fence/table is open at this point in the ORIGINAL
+                # document, independent of how lines get bucketed into
+                # chunks -- so the new chunk-in-progress starts clean.
+                fence_open = False
+
+            chunk_lines.append(line)
+            chunk_tokens += line_tokens
+
+            if state in ("open", "inside"):
+                fence_open = True
+            elif state == "close":
+                fence_open = False
+
+            prev_was_table_row = is_table_row
+
+        final_text = "\n".join(chunk_lines).strip()
+        if final_text:
+            chunks.append(final_text)
 
         return chunks
 
     def _get_overlap_lines(self, content: str, max_tokens: int | None = None) -> str:
-        """Extract last N lines for overlap"""
+        """Extract trailing lines for overlap.
+
+        Fix A (2026-07): fence-aware. `content` here is always a single,
+        already-finished chunk, which by construction (see
+        `split_into_chunks`) never ends with an open/unclosed fence -- but
+        it may well END with a *complete* fenced block (open+close both
+        present). We walk backward and stop as soon as we reach any line
+        whose fence state is not "outside" (i.e. any fence delimiter or
+        fence-interior line), which means we never copy a fence fragment
+        -- partial OR complete -- into the overlap. This is deliberately
+        stricter than "just avoid partial fragments": duplicating a whole
+        code block purely for overlap purposes wastes most of the overlap
+        token budget on content with little retrieval value, so we skip
+        fenced content entirely and only pull plain-text tail lines.
+
+        A chunk that ends exactly at a fence close therefore contributes
+        no overlap (empty string) rather than risk re-emitting a stray,
+        unmatched fence delimiter into the next chunk.
+        """
         if max_tokens is None:
             max_tokens = self.overlap
 
         lines = content.split("\n")
-        overlap_lines = []
+        fence_states = detect_fence_states(lines)
+        overlap_lines: list[str] = []
         token_count = 0
 
-        # Walk backward to collect overlap
-        for line in reversed(lines):
+        # Walk backward to collect overlap, stopping at any fence content.
+        for idx in range(len(lines) - 1, -1, -1):
+            if fence_states[idx] != "outside":
+                break
+            line = lines[idx]
             line_tokens = self._estimate_tokens(line)
             if token_count + line_tokens > max_tokens:
                 break
