@@ -41,6 +41,9 @@ target-version = "py311"
 # Use Ruff's default rule set (pyflakes F + a curated pycodestyle subset).
 # The legacy codebase is clean under these; stricter families (I/B/UP/full E)
 # can be adopted incrementally per-package without a disruptive mass reformat.
+# Pinned explicitly to the classic default set: newer ruff releases widened
+# their defaults, which made the unpinned CI ruff fail on untouched code.
+select = ["E4", "E7", "E9", "F"]
 ignore = ["E501"]  # long lines are not hard-enforced
 
 [tool.pytest.ini_options]
