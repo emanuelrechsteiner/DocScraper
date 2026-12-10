@@ -72,7 +72,7 @@ import time
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Optional, cast
 
 from ..models.schemas import BillingTier
 
@@ -260,7 +260,8 @@ class UsageService:
         try:
             from redis.exceptions import RedisError
 
-            raw = client.get(self._redis_key(identity, now))
+            # Sync client: get() returns bytes/str/None, not an Awaitable.
+            raw = cast("bytes | str | None", client.get(self._redis_key(identity, now)))
             return int(raw) if raw is not None else 0
         except RedisError as exc:
             self._mark_degraded("read", identity, exc)

@@ -319,13 +319,18 @@ class _FakeAsyncRedisClient:
 
 class TestStartupFailsLoudWithoutRedis:
     @pytest.mark.asyncio
-    async def test_refuses_to_start_when_redis_is_unreachable(self) -> None:
+    async def test_refuses_to_start_when_redis_is_unreachable(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         """Fix 3: boots must fail loud, not silently serve traffic with
-        rate limiting disabled. Exercised against the real (absent, in this
-        test environment) settings.redis_url — no mocking needed for the
-        failure case."""
+        rate limiting disabled. The client is faked as unreachable because
+        CI runs a real Redis service on settings.redis_url."""
         from api.app import _verify_redis_reachable_or_fail
 
+        monkeypatch.setattr(
+            "redis.asyncio.from_url",
+            lambda *a, **kw: _FakeAsyncRedisClient(should_fail=True),
+        )
         with pytest.raises(RuntimeError, match="Redis"):
             await _verify_redis_reachable_or_fail()
 
